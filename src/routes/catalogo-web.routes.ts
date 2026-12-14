@@ -143,7 +143,8 @@ async function guardarImagenesProducto(codigo: string, body: Record<string, unkn
       const prev = imagenes[i];
       const hash = item.hash && /^[a-f0-9]{8,64}$/i.test(item.hash) ? item.hash.toLowerCase() : (prev?.hash || null);
       if (typeof item.dataUrl === 'string' && item.dataUrl.startsWith('data:')) {
-        if (prev?.hash && hash === prev.hash && prev.url) { next.push(prev); continue; }
+        // Siempre reprocesar cuando llega la imagen: el hash/URL se calculan por contenido real
+        // para evitar reutilizar un nombre viejo cacheado como immutable.
         const g = await guardarImagen(codigo, item.dataUrl, hash, String(i + 1));
         next.push({ url: g.url, thumb: g.thumb, medium: g.medium, hash: g.hash });
       } else if (typeof item.url === 'string' && item.url) {
@@ -160,13 +161,12 @@ async function guardarImagenesProducto(codigo: string, body: Record<string, unkn
         if (f.startsWith(prefijo) && !keep.has(f)) fs.unlinkSync(path.join(carpetaImagenes, f));
       }
     } catch {}
-  } else if (typeof body.imagen === 'string' && body.imagen) {
+  } else if (typeof body.imagen === 'string' && body.imagen.startsWith('data:')) {
+    // Reprocesar siempre: el nombre/URL sale del hash real del contenido.
     const hashEnviado = typeof body.imagenHash === 'string' && /^[a-f0-9]{8,64}$/i.test(body.imagenHash) ? body.imagenHash.toLowerCase() : null;
-    if (!hashEnviado || hashEnviado !== imagenHash || !imagenes.length) {
-      const guardada = await guardarImagen(codigo, body.imagen, hashEnviado, '1');
-      imagenes = [{ url: guardada.url, thumb: guardada.thumb, medium: guardada.medium, hash: guardada.hash }, ...imagenes.slice(1)];
-      imageMainIndex = 0;
-    }
+    const guardada = await guardarImagen(codigo, body.imagen, hashEnviado, '1');
+    imagenes = [{ url: guardada.url, thumb: guardada.thumb, medium: guardada.medium, hash: guardada.hash }, ...imagenes.slice(1)];
+    imageMainIndex = 0;
   } else if (body.imagen === null) {
     borrarImagenes(codigo);
     deleteImageVariantsByPrefix(SUBCARPETA, codigoArchivo(codigo));

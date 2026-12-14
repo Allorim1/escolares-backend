@@ -49,9 +49,9 @@ export async function processImageBuffer(opts: {
   const folder = opts.folder.replace(/[^a-zA-Z0-9_-]/g, '');
   const dir = path.join(uploadsRoot, folder);
   ensureDir(dir);
-  const hash = (opts.hashHint && /^[a-f0-9]{8,64}$/i.test(opts.hashHint))
-    ? opts.hashHint.toLowerCase().slice(0, 16)
-    : crypto.createHash('sha1').update(opts.buffer).digest('hex').slice(0, 12);
+  // Hash derivado del contenido real (no del hint del cliente) para que un cambio
+  // de imagen siempre produzca una URL/nombre nuevo y no quede cache "immutable" viejo.
+  const hash = crypto.createHash('sha1').update(opts.buffer).digest('hex').slice(0, 12);
   const base = safeBaseName(opts.baseName);
   const thumbName = `${base}-${hash}-thumb.webp`;
   const mediumName = `${base}-${hash}-medium.webp`;
