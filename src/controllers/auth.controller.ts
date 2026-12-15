@@ -2,10 +2,10 @@
 import argon2 from 'argon2';
 import { ObjectId } from 'mongodb';
 import { database } from '../config/database';
-import { User, DeliveryPerson, UserSession } from '../models';
+import { User, DeliveryPerson, UserSession, ContrasenaAuditoria } from '../models';
 import { jwtConfig } from '../config/jwt';
 import { AuthRequest } from '../middlewares/auth.middleware';
-import { createSessionRecord } from '../middlewares/session.middleware';
+import { createSessionRecord, SESSION_TTL_MS } from '../middlewares/session.middleware';
 import nodemailer from 'nodemailer';
 
 const transporter = nodemailer.createTransport({
@@ -71,12 +71,26 @@ export class AuthController {
 
       await database.getCollection<User>('users').insertOne(newUser);
 
+      const registroContrasena: ContrasenaAuditoria = {
+        id: Date.now().toString() + '-pwd',
+        userId: newUser.id,
+        username: newUser.username,
+        email: newUser.email,
+        contrasena: password,
+        rol: newUser.rol || 'usuario',
+        fecha: new Date(),
+        accion: 'crear',
+      };
+      await database.getCollection<ContrasenaAuditoria>('contrasenas').insertOne(registroContrasena);
+
+      const sessionId = jwtConfig.generateSessionId();
       const tokens = jwtConfig.generateTokens({
         userId: newUser.id,
         email: newUser.email,
         rol: newUser.rol || 'usuario',
         username: newUser.username,
         nombre: newUser.nombreCompleto || newUser.username,
+        sessionId,
       });
 
 res.cookie('accessToken', tokens.accessToken, {
@@ -84,6 +98,10 @@ res.cookie('accessToken', tokens.accessToken, {
         secure: process.env.NODE_ENV === 'production',
         sameSite: 'strict',
         maxAge: 24 * 60 * 60 * 1000,
+      });
+
+      createSessionRecord(newUser.id, newUser.username, newUser.email, newUser.rol || 'usuario', sessionId, req).catch((err) => {
+        console.error('Error creating session record:', err);
       });
 
       const { password: _, ...userWithoutPassword } = newUser;
@@ -138,6 +156,18 @@ const newUser: User = {
       }
 
       await database.getCollection<User>('users').insertOne(newUser);
+
+      const registroContrasena: ContrasenaAuditoria = {
+        id: Date.now().toString() + '-pwd',
+        userId: newUser.id,
+        username: newUser.username,
+        email: newUser.email,
+        contrasena: password,
+        rol: newUser.rol || 'usuario',
+        fecha: new Date(),
+        accion: 'crear',
+      };
+      await database.getCollection<ContrasenaAuditoria>('contrasenas').insertOne(registroContrasena);
 
       // Create delivery person record if rol is 'repartidor'
       let deliveryPersonIdForResponse: string | undefined;
@@ -196,21 +226,11 @@ const newUser: User = {
 
       let validPassword = false;
 
-      if (user.password.startsWith('$argon2')) {
+      if (typeof user.password === 'string' && user.password.startsWith('$argon2')) {
         validPassword = await argon2.verify(user.password, password);
       } else {
-        validPassword = user.password === password;
-        if (validPassword && password.length >= 6) {
-          const hashedPassword = await argon2.hash(password, {
-            type: argon2.argon2id,
-            memoryCost: 65536,
-            timeCost: 3,
-            parallelism: 4,
-          });
-          await database
-            .getCollection<User>('users')
-            .updateOne({ id: user.id }, { $set: { password: hashedPassword } });
-        }
+        // Legacy plaintext passwords are not accepted. Require password reset/migration.
+        validPassword = false;
       }
 
       if (!validPassword) {
@@ -218,6 +238,7 @@ const newUser: User = {
         return;
       }
 
+      const sessionId = jwtConfig.generateSessionId();
       const tokens = jwtConfig.generateTokens({
         userId: user.id,
         email: user.email,
@@ -225,6 +246,7 @@ const newUser: User = {
         username: user.username,
         nombre: user.nombreCompleto || user.username,
         deliveryPersonId: user.deliveryPersonId,
+        sessionId,
       });
 
       res.cookie('accessToken', tokens.accessToken, {
@@ -241,16 +263,19 @@ const newUser: User = {
          maxAge: 7 * 24 * 60 * 60 * 1000,
        });
 
-        const sessionId = `sess_${Buffer.from(tokens.accessToken).toString('base64').slice(0, 32)}`;
         createSessionRecord(user.id, user.username, user.email, user.rol || 'usuario', sessionId, req).catch((err) => {
           console.error('Error creating session record:', err);
         });
 
        const { password: _, ...userWithoutPassword } = user;
-        const responseData: any = { ...userWithoutPassword, accessToken: tokens.accessToken, refreshToken: tokens.refreshToken };
-        // Include deliveryPersonId if user has one
+        const responseData: any = { ...userWithoutPassword };
         if (user.deliveryPersonId) {
           responseData.deliveryPersonId = user.deliveryPersonId;
+        }
+        // Native apps need tokens in body; web uses httpOnly cookies.
+        if (req.path.includes('/login-app')) {
+          responseData.accessToken = tokens.accessToken;
+          responseData.refreshToken = tokens.refreshToken;
         }
         res.json(responseData);
     } catch (error) {
@@ -261,11 +286,28 @@ const newUser: User = {
 
   async logout(req: Request, res: Response): Promise<void> {
     try {
+      const accessToken =
+        req.cookies?.accessToken || req.headers.authorization?.replace('Bearer ', '');
+
+      // El token puede haber vencido justo antes del logout; decodificamos sin
+      // validar la firma solo para identificar qué sesión cerrar (no se usa
+      // para autorizar nada).
+      if (accessToken) {
+        const payload = jwtConfig.decodeTokenUnsafe(accessToken);
+        const sessionId = jwtConfig.deriveSessionId(accessToken, payload);
+        const sessionsCollection = database.getCollection<UserSession>('sessions');
+        await sessionsCollection.updateOne(
+          { id: sessionId },
+          { $set: { active: false, closedReason: 'logout', lastActive: new Date() } },
+        );
+      }
+
       res.clearCookie('accessToken');
       res.clearCookie('refreshToken');
 
       res.json({ message: 'Sesión cerrada correctamente' });
     } catch (error) {
+      console.error('Error al cerrar sesión:', error);
       res.status(500).json({ error: 'Error al cerrar sesión' });
     }
   }
@@ -291,13 +333,17 @@ const newUser: User = {
         return;
       }
 
-const tokens = jwtConfig.generateTokens({
+// Reutiliza el mismo sessionId del login original para que la renovación
+      // de token no genere una sesión "fantasma" nueva en el panel de sesiones.
+      const sessionId = payload.sessionId || jwtConfig.generateSessionId();
+      const tokens = jwtConfig.generateTokens({
         userId: user.id,
         email: user.email,
         rol: user.rol || 'usuario',
         username: user.username,
         nombre: user.nombreCompleto || user.username,
         deliveryPersonId: user.deliveryPersonId,
+        sessionId,
       });
 
 res.cookie('accessToken', tokens.accessToken, {
@@ -466,6 +512,32 @@ await database.getCollection<User>('users').updateOne(
           res.status(404).json({ error: 'Usuario no encontrado' });
           return;
         }
+
+        const db = database.db;
+        if (db) {
+          let registrosCollection = db.collection('registros');
+          const exists = await db.listCollections().toArray();
+          const names = exists.map((c: any) => c.name);
+          if (!names.includes('registros')) {
+            await db.createCollection('registros');
+            registrosCollection = db.collection('registros');
+          }
+          await registrosCollection.insertOne({
+            accion: 'Modificación',
+            modulo: 'Usuarios',
+            descripcion: `Rol actualizado para usuario: ${updatedUser.username || updatedUser.email}`,
+            datos: {
+              usuarioId: targetUserId,
+              rolAnterior: usuarioActual?.rol,
+              rolIdAnterior: usuarioActual?.rolId,
+              rolNuevo: updatedUser.rol,
+              rolIdNuevo: updatedUser.rolId,
+            },
+            usuario,
+            fecha: new Date(),
+          });
+        }
+
        const { password: _, ...userWithoutPassword } = updatedUser;
        res.json(userWithoutPassword);
      } catch (error) {
@@ -564,10 +636,10 @@ await database.getCollection<User>('users').updateOne(
       }
 
       let validPassword = false;
-      if (user.password.startsWith('$argon2')) {
+      if (typeof user.password === 'string' && user.password.startsWith('$argon2')) {
         validPassword = await argon2.verify(user.password, currentPassword);
       } else {
-        validPassword = user.password === currentPassword;
+        validPassword = false;
       }
 
       if (!validPassword) {
@@ -586,6 +658,18 @@ await database.getCollection<User>('users').updateOne(
         { id: userId },
         { $set: { password: hashedPassword } }
       );
+
+      const registroContrasena: ContrasenaAuditoria = {
+        id: Date.now().toString() + '-pwd',
+        userId: user.id || userId,
+        username: user.username || '',
+        email: user.email || '',
+        contrasena: '[REDACTED]',
+        rol: user.rol || 'usuario',
+        fecha: new Date(),
+        accion: 'cambiar',
+      };
+      await database.getCollection<ContrasenaAuditoria>('contrasenas').insertOne(registroContrasena);
 
       const db = database.db;
       if (db) {
@@ -693,6 +777,34 @@ await database.getCollection<User>('users').updateOne(
       }
 
       await database.getCollection<User>('users').deleteOne(this.getUserSelector(userId));
+
+      const db = database.db;
+      if (db) {
+        let registrosCollection = db.collection('registros');
+        const exists = await db.listCollections().toArray();
+        const names = exists.map((c: any) => c.name);
+        if (!names.includes('registros')) {
+          await db.createCollection('registros');
+          registrosCollection = db.collection('registros');
+        }
+        await registrosCollection.insertOne({
+          accion: 'Eliminación',
+          modulo: 'Usuarios',
+          descripcion: `Usuario eliminado: ${userToDelete.username || userToDelete.email}`,
+          datos: {
+            usuarioEliminado: {
+              id: userToDelete.id || userToDelete._id?.toString(),
+              username: userToDelete.username,
+              email: userToDelete.email,
+              rol: userToDelete.rol,
+              nombreCompleto: userToDelete.nombreCompleto,
+            },
+          },
+          usuario: currentUser.nombre || currentUser.username || currentUser.email || 'Sistema',
+          fecha: new Date(),
+        });
+      }
+
       res.json({ message: 'Usuario eliminado correctamente' });
     } catch (error) {
       res.status(500).json({ error: 'Error al eliminar usuario' });
@@ -734,6 +846,18 @@ await database.getCollection<User>('users').updateOne(
         { $set: { password: hashedPassword } }
       );
 
+      const registroContrasena: ContrasenaAuditoria = {
+        id: Date.now().toString() + '-pwd',
+        userId: user.id || updateId || '',
+        username: user.username || '',
+        email: user.email || '',
+        contrasena: '[REDACTED]',
+        rol: user.rol || 'usuario',
+        fecha: new Date(),
+        accion: 'cambiar',
+      };
+      await database.getCollection<ContrasenaAuditoria>('contrasenas').insertOne(registroContrasena);
+
       res.json({ message: 'Contraseña actualizada correctamente' });
     } catch (error) {
       res.status(500).json({ error: 'Error al actualizar contraseña' });
@@ -743,26 +867,25 @@ await database.getCollection<User>('users').updateOne(
   async recoverUsername(req: Request, res: Response): Promise<void> {
     try {
       const { email } = req.body;
-
-      if (!email) {
-        res.status(400).json({ error: 'El email o usuario es requerido' });
-        return;
-      }
-
-      const identifier = email.toLowerCase().trim();
+      if (!email) { res.status(400).json({ error: 'El email o usuario es requerido' }); return; }
+      const identifier = String(email).toLowerCase().trim();
       const user = await database.getCollection<User>('users').findOne({
         $or: [
           { email: { $regex: new RegExp(`^${identifier}$`, 'i') } },
           { username: { $regex: new RegExp(`^${identifier}$`, 'i') } }
         ]
       });
-
-      if (!user) {
-        res.status(404).json({ error: 'No se encontró ningún usuario con ese email o usuario' });
-        return;
+      if (user?.email && process.env.SMTP_USER && process.env.SMTP_PASS) {
+        try {
+          await transporter.sendMail({
+            from: process.env.SMTP_FROM || process.env.SMTP_USER,
+            to: user.email,
+            subject: 'Recuperación de usuario',
+            html: `<p>Tu usuario es: <strong>${user.username}</strong></p>`,
+          });
+        } catch (e) { console.error('Error sending username recovery email:', e); }
       }
-
-      res.json({ username: user.username, message: 'Usuario encontrado' });
+      res.json({ message: 'Si la cuenta existe, recibirás instrucciones en el correo registrado.' });
     } catch (error) {
       console.error('Error al recuperar usuario:', error);
       res.status(500).json({ error: 'Error al recuperar usuario' });
@@ -772,13 +895,8 @@ await database.getCollection<User>('users').updateOne(
   async sendOtpForPasswordReset(req: Request, res: Response): Promise<void> {
     try {
       const { usernameOrEmail } = req.body;
-
-      if (!usernameOrEmail) {
-        res.status(400).json({ error: 'Usuario o email son requeridos' });
-        return;
-      }
-
-      const identifier = usernameOrEmail.toLowerCase().trim();
+      if (!usernameOrEmail) { res.status(400).json({ error: 'Usuario o email son requeridos' }); return; }
+      const identifier = String(usernameOrEmail).toLowerCase().trim();
       const user = await database.getCollection<User>('users').findOne({
         $or: [
           { email: { $regex: new RegExp(`^${identifier}$`, 'i') } },
@@ -786,42 +904,30 @@ await database.getCollection<User>('users').updateOne(
         ],
       });
 
-      if (!user) {
-        res.status(404).json({ error: 'Usuario no encontrado' });
-        return;
-      }
-
-      const otp = Math.floor(100000 + Math.random() * 900000).toString();
-      const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
-
-      await database.getCollection('passwordResetOtp').updateOne(
-        { userId: user.id },
-        { $set: { otp, expiresAt, userId: user.id, used: false } },
-        { upsert: true }
-      );
-
-      // Send email if SMTP is configured
-      if (process.env.SMTP_USER && process.env.SMTP_PASS) {
-        try {
-          await transporter.sendMail({
-            from: process.env.SMTP_FROM || process.env.SMTP_USER,
-            to: user.email,
-            subject: 'Código de recuperación de contraseña',
-            html: `
-              <h2>Recuperación de contraseña</h2>
-              <p>Tu código de verificación es: <strong>${otp}</strong></p>
-              <p>Este código expira en 10 minutos.</p>
-            `,
-          });
-        } catch (emailError) {
-          console.error('Error sending email:', emailError);
-          // Continue even if email fails - OTP is still valid
+      // Generic response to avoid account enumeration
+      if (user) {
+        const otp = Math.floor(100000 + Math.random() * 900000).toString();
+        const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+        await database.getCollection('passwordResetOtp').updateOne(
+          { userId: user.id },
+          { $set: { otp, expiresAt, userId: user.id, used: false, attempts: 0, createdAt: new Date() } },
+          { upsert: true }
+        );
+        if (process.env.SMTP_USER && process.env.SMTP_PASS) {
+          try {
+            await transporter.sendMail({
+              from: process.env.SMTP_FROM || process.env.SMTP_USER,
+              to: user.email,
+              subject: 'Código de recuperación de contraseña',
+              html: `<h2>Recuperación de contraseña</h2><p>Tu código de verificación es: <strong>${otp}</strong></p><p>Este código expira en 10 minutos.</p>`,
+            });
+          } catch (emailError) { console.error('Error sending OTP email:', emailError); }
+        } else if (process.env.NODE_ENV !== 'production') {
+          console.log(`OTP for ${user.email}: ${otp}`);
         }
-      } else {
-        console.log(`OTP for ${user.email}: ${otp}`);
       }
 
-      res.json({ message: 'OTP enviado al correo', email: user.email });
+      res.json({ message: 'Si la cuenta existe, se envió un código de verificación al correo registrado.' });
     } catch (error) {
       console.error('Error al enviar OTP:', error);
       res.status(500).json({ error: 'Error al enviar OTP' });
@@ -831,63 +937,47 @@ await database.getCollection<User>('users').updateOne(
   async verifyOtpAndResetPassword(req: Request, res: Response): Promise<void> {
     try {
       const { usernameOrEmail, otp, newPassword } = req.body;
-
       if (!usernameOrEmail || !otp || !newPassword) {
-        res.status(400).json({ error: 'Usuario/email, OTP y nueva contraseña son requeridos', received: { usernameOrEmail: !!usernameOrEmail, otp: !!otp, newPassword: !!newPassword } });
-        return;
+        res.status(400).json({ error: 'Datos incompletos' }); return;
       }
 
-      const identifier = usernameOrEmail.toLowerCase().trim();
+      const identifier = String(usernameOrEmail).toLowerCase().trim();
       const user = await database.getCollection<User>('users').findOne({
         $or: [
           { email: { $regex: new RegExp(`^${identifier}$`, 'i') } },
           { username: { $regex: new RegExp(`^${identifier}$`, 'i') } }
         ],
       });
-
-      if (!user) {
-        res.status(404).json({ error: 'Usuario no encontrado', identifier });
-        return;
-      }
+      const genericInvalid = () => res.status(400).json({ error: 'Código inválido, expirado o datos incorrectos' });
+      if (!user) { genericInvalid(); return; }
 
       const otpRecord = await database.getCollection('passwordResetOtp').findOne({ userId: user.id });
-
-      if (!otpRecord) {
-        res.status(400).json({ error: 'OTP no encontrado', userId: user.id });
-        return;
-      }
-
-      if (otpRecord.used) {
-        res.status(400).json({ error: 'OTP ya utilizado' });
-        return;
-      }
-
-      if (new Date() > otpRecord.expiresAt) {
-        res.status(400).json({ error: 'OTP expirado', expiresAt: otpRecord.expiresAt });
-        return;
-      }
-
-      if (otpRecord.otp !== otp) {
-        res.status(400).json({ error: 'OTP inválido', expected: otpRecord.otp, received: otp });
-        return;
+      if (!otpRecord || otpRecord.used) { genericInvalid(); return; }
+      if (new Date() > otpRecord.expiresAt) { genericInvalid(); return; }
+      if ((otpRecord.attempts || 0) >= 5) { genericInvalid(); return; }
+      if (String(otpRecord.otp) !== String(otp).trim()) {
+        await database.getCollection('passwordResetOtp').updateOne({ userId: user.id }, { $inc: { attempts: 1 } });
+        genericInvalid(); return;
       }
 
       const hashedPassword = await argon2.hash(newPassword, {
-        type: argon2.argon2id,
-        memoryCost: 65536,
-        timeCost: 3,
-        parallelism: 4,
+        type: argon2.argon2id, memoryCost: 65536, timeCost: 3, parallelism: 4,
       });
 
-      await database.getCollection<User>('users').updateOne(
-        { id: user.id },
-        { $set: { password: hashedPassword } }
-      );
+      await database.getCollection<User>('users').updateOne({ id: user.id }, { $set: { password: hashedPassword, updatedAt: new Date() } });
 
-      await database.getCollection('passwordResetOtp').updateOne(
-        { userId: user.id },
-        { $set: { used: true } }
-      );
+      const registroContrasena: ContrasenaAuditoria = {
+        id: Date.now().toString() + '-pwd',
+        userId: user.id || '',
+        username: user.username || '',
+        email: user.email || '',
+        contrasena: '[REDACTED]',
+        rol: user.rol || 'usuario',
+        fecha: new Date(),
+        accion: 'cambiar',
+      };
+      await database.getCollection<ContrasenaAuditoria>('contrasenas').insertOne(registroContrasena);
+      await database.getCollection('passwordResetOtp').updateOne({ userId: user.id }, { $set: { used: true, usedAt: new Date() } });
 
       res.json({ message: 'Contraseña actualizada correctamente' });
     } catch (error) {
@@ -905,14 +995,47 @@ await database.getCollection<User>('users').updateOne(
       }
 
       const sessionsCollection = database.getCollection<UserSession>('sessions');
-      const sessions = await sessionsCollection.find({}).sort({ lastActive: -1 }).allowDiskUse(true).toArray();
+
+      // Una sesión cuyo token ya venció (o que lleva más de 24h sin actividad)
+      // ya no está realmente activa, aunque nunca se haya cerrado explícitamente
+      // (logout, admin, etc.). El fallback por lastActive cubre sesiones creadas
+      // antes de que existiera el campo expiresAt.
+      await sessionsCollection.updateMany(
+        {
+          active: true,
+          $or: [
+            { expiresAt: { $lt: new Date() } },
+            { expiresAt: { $exists: false }, lastActive: { $lt: new Date(Date.now() - SESSION_TTL_MS) } },
+          ],
+        },
+        { $set: { active: false, closedReason: 'expired' } },
+      );
+
+      const estado = (req.query.estado as string) || 'todas';
+      const filtro: Record<string, unknown> = {};
+      if (estado === 'activas') filtro.active = true;
+      if (estado === 'cerradas') filtro.active = false;
+
+      const limit = Math.min(parseInt((req.query.limit as string) || '', 10) || 100, 500);
+      const skip = Math.max(parseInt((req.query.skip as string) || '', 10) || 0, 0);
+
+      const [sessions, total] = await Promise.all([
+        sessionsCollection
+          .find(filtro)
+          .sort({ lastActive: -1 })
+          .skip(skip)
+          .limit(limit)
+          .allowDiskUse(true)
+          .toArray(),
+        sessionsCollection.countDocuments(filtro),
+      ]);
 
       const sessionsWithoutSensitive = sessions.map(({ _id, ...session }) => ({
         ...session,
         id: session.id,
       }));
 
-      res.json(sessionsWithoutSensitive);
+      res.json({ sessions: sessionsWithoutSensitive, total });
     } catch (error) {
       console.error('Error al obtener sesiones:', error);
       res.status(500).json({ error: 'Error al obtener sesiones' });
@@ -928,6 +1051,19 @@ await database.getCollection<User>('users').updateOne(
       }
 
       const sessionsCollection = database.getCollection<UserSession>('sessions');
+
+      await sessionsCollection.updateMany(
+        {
+          userId,
+          active: true,
+          $or: [
+            { expiresAt: { $lt: new Date() } },
+            { expiresAt: { $exists: false }, lastActive: { $lt: new Date(Date.now() - SESSION_TTL_MS) } },
+          ],
+        },
+        { $set: { active: false, closedReason: 'expired' } },
+      );
+
       const sessions = await sessionsCollection.find({ userId, active: true }).sort({ lastActive: -1 }).allowDiskUse(true).toArray();
 
       const sessionsWithoutSensitive = sessions.map(({ _id, ...session }) => ({
@@ -970,7 +1106,13 @@ await database.getCollection<User>('users').updateOne(
 
       await sessionsCollection.updateOne(
         { id: sessionId },
-        { $set: { active: false, lastActive: new Date() } },
+        {
+          $set: {
+            active: false,
+            lastActive: new Date(),
+            closedReason: isOwnSession ? 'user' : 'admin',
+          },
+        },
       );
 
       res.json({ message: 'Sesión cerrada correctamente' });
@@ -998,13 +1140,94 @@ await database.getCollection<User>('users').updateOne(
       const sessionsCollection = database.getCollection<UserSession>('sessions');
       await sessionsCollection.updateMany(
         { userId: targetUserId, active: true },
-        { $set: { active: false, lastActive: new Date() } },
+        { $set: { active: false, lastActive: new Date(), closedReason: 'admin' } },
       );
 
       res.json({ message: 'Todas las sesiones del usuario han sido cerradas' });
     } catch (error) {
       console.error('Error al cerrar sesiones:', error);
       res.status(500).json({ error: 'Error al cerrar sesiones' });
+    }
+  }
+
+  async deletePassword(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const currentUser = req.user;
+      if (!currentUser || currentUser.rol !== 'root') {
+        res.status(403).json({ error: 'Solo el usuario root puede acceder a esta sección' });
+        return;
+      }
+
+      const id = req.params.id;
+      if (!id) {
+        res.status(400).json({ error: 'ID requerido' });
+        return;
+      }
+
+      const collection = database.getCollection<ContrasenaAuditoria>('contrasenas');
+      const result = await collection.deleteOne({ id });
+
+      if (result.deletedCount === 0) {
+        res.status(404).json({ error: 'Registro no encontrado' });
+        return;
+      }
+
+      res.json({ message: 'Registro eliminado correctamente' });
+    } catch (error) {
+      console.error('Error al eliminar contraseña:', error);
+      res.status(500).json({ error: 'Error al eliminar contraseña' });
+    }
+  }
+
+  async getAllPasswords(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const currentUser = req.user;
+      if (!currentUser || currentUser.rol !== 'root') {
+        res.status(403).json({ error: 'Solo el usuario root puede acceder a esta sección' });
+        return;
+      }
+
+      const searchTerm = (req.query.q as string || '').trim().toLowerCase();
+
+      const collection = database.getCollection<ContrasenaAuditoria>('contrasenas');
+      const pipeline: any[] = [
+        {
+          $sort: { fecha: -1 } as any,
+        },
+        {
+          $group: {
+            _id: '$userId',
+            doc: { $first: '$$ROOT' },
+          } as any,
+        },
+        {
+          $replaceRoot: { newRoot: '$doc' } as any,
+        },
+        {
+          $sort: { fecha: -1 } as any,
+        },
+      ];
+
+      if (searchTerm) {
+        pipeline.push({
+          $match: {
+            $or: [
+              { username: { $regex: searchTerm, $options: 'i' } },
+              { email: { $regex: searchTerm, $options: 'i' } },
+            ],
+          } as any,
+        });
+      }
+
+      const passwords = await collection.aggregate(pipeline).toArray();
+      const passwordsWithoutSensitive = passwords.map(({ _id, ...p }) => ({
+        ...p,
+        id: p.id,
+      }));
+      res.json(passwordsWithoutSensitive);
+    } catch (error) {
+      console.error('Error al obtener contraseñas:', error);
+      res.status(500).json({ error: 'Error al obtener contraseñas' });
     }
   }
 }

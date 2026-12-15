@@ -1,9 +1,33 @@
 import { Router, Request, Response } from 'express';
 import { database } from '../config/database';
 import { authenticateToken } from '../middlewares/auth.middleware';
-import { Order, OrderStatus } from '../models';
+import { validateBody } from '../middlewares/validate.middleware';
+import { Order, OrderStatus, ORDER_STATUS_TRANSITIONS } from '../models';
 
 const router = Router();
+
+const getAuthUser = async (userId?: string) => {
+  if (!userId) return null;
+  return database.getCollection<any>('users').findOne({ id: userId });
+};
+const isAdminRole = (user: any) => user?.rol === 'root' || user?.rol === 'admin' || user?.isAdmin === true;
+const canManageOrderStatus = async (req: Request, order: Order, nextStatus: OrderStatus) => {
+  const user = await getAuthUser(req.user?.userId);
+  if (!user) return { ok: false, code: 401, error: 'No autorizado' };
+  const admin = isAdminRole(user);
+  const isOwner = order.userId === user.id;
+  const isDelivery = user.rol === 'repartidor' && !!user.deliveryPersonId && user.deliveryPersonId === order.deliveryPersonId;
+
+  const allowed: OrderStatus[] = ORDER_STATUS_TRANSITIONS[order.status] || [];
+  if (!allowed.includes(nextStatus)) return { ok: false, code: 409, error: `Transición inválida: ${order.status} -> ${nextStatus}` };
+
+  if (admin) return { ok: true, user };
+  if (isOwner && nextStatus === 'cancelado' && ['confirmar', 'pendiente'].includes(order.status)) return { ok: true, user };
+  if (isDelivery && nextStatus === 'enviado' && ['procesado', 'procesando'].includes(order.status)) return { ok: true, user };
+  if (isDelivery && nextStatus === 'entregado' && order.status === 'enviado') return { ok: true, user };
+  return { ok: false, code: 403, error: 'No tienes permisos para cambiar este estado' };
+};
+
 
 const crearRegistro = async (database: any, accion: string, modulo: string, descripcion: string, datos: any, usuario: string) => {
   const db = database.db;
@@ -165,139 +189,213 @@ router.get('/:id', authenticateToken, async (req: Request, res: Response) => {
   }
 });
 
-router.post('/', authenticateToken, async (req: Request, res: Response) => {
+const emitOrderEvent = (io: any, event: string, payload: any) => {
+  if (!io) return;
+  io.emit(event, payload);
+  io.emit('order-event', { event, ...payload, at: new Date().toISOString() });
+};
+
+router.post('/', authenticateToken, validateBody({ items:{required:true,type:'array'}, total:{required:true,type:'number',min:0}, nombre:{required:true,type:'string',minLength:2,maxLength:120}, cedula:{required:true,type:'string',minLength:3,maxLength:40}, telefono:{required:true,type:'string',minLength:5,maxLength:40}, direccion:{required:true,type:'string',minLength:3,maxLength:500}, metodoPago:{required:true,type:'string',minLength:2,maxLength:80}, referencia:{type:'string',maxLength:120}, fotoComprobante:{type:'string',maxLength:20000000}, idempotencyKey:{type:'string',minLength:8,maxLength:128}, deliveryType:{type:'string',enum:['express','programado']}, scheduledFor:{type:'string',maxLength:40}, shippingRef:{type:'number',min:0,max:1000000}, shippingLabel:{type:'string',maxLength:120}, direccionCompleta:{type:'string',maxLength:500}, placeId:{type:'string',maxLength:200}, latitud:{type:'number'}, longitud:{type:'number'}, bancoEmisor:{type:'string',maxLength:120}, cedulaTitular:{type:'string',maxLength:40}, correo:{type:'string',maxLength:200}, paymentStatus:{type:'string',enum:['pendiente','pagado','contra_entrega','fallido']} }), async (req: Request, res: Response) => {
   try {
     const userId = req.user?.userId;
-    const { items, total, nombre, cedula, telefono, direccion, placeId, direccionCompleta, latitud, longitud, metodoPago, referencia, fotoComprobante, bancoEmisor, cedulaTitular, correo } = req.body;
+    const { items, total, nombre, cedula, telefono, direccion, placeId, direccionCompleta, latitud, longitud, metodoPago, referencia, fotoComprobante, bancoEmisor, cedulaTitular, correo, idempotencyKey, deliveryType, scheduledFor, shippingRef, shippingLabel, paymentStatus } = req.body;
 
-    if (!userId) {
-      res.status(401).json({ error: 'No autorizado' });
+    if (!userId) { res.status(401).json({ error: 'No autorizado' }); return; }
+    if (!Array.isArray(items) || items.length === 0) { res.status(400).json({ error: 'El pedido debe tener productos' }); return; }
+    if (typeof latitud !== 'number' || typeof longitud !== 'number' || Number.isNaN(latitud) || Number.isNaN(longitud)) {
+      res.status(400).json({ error: 'La dirección de entrega debe incluir coordenadas válidas (latitud/longitud).' }); return;
+    }
+
+    const ordersCol = database.getCollection<Order>('orders');
+    const idem = typeof idempotencyKey === 'string' ? idempotencyKey.trim() : '';
+    if (idem) {
+      const existing = await ordersCol.findOne({ userId, idempotencyKey: idem } as any);
+      if (existing) { res.status(200).json(existing); return; }
+    }
+
+    const productsCol = database.getCollection<any>('products');
+    const normalizedItems: any[] = [];
+    const issues: any[] = [];
+    let subtotal = 0;
+
+    for (const raw of items) {
+      const productId = String(raw?.productId ?? '').trim();
+      const qty = Number(raw?.quantity);
+      const colorId = raw?.colorId ? String(raw.colorId) : undefined;
+      const colorNombre = raw?.colorNombre ? String(raw.colorNombre) : undefined;
+      if (!productId || !Number.isInteger(qty) || qty < 1 || qty > 999) {
+        issues.push({ productId, message: 'Cantidad inválida' }); continue;
+      }
+      const product = await productsCol.findOne({ id: productId });
+      if (!product) { issues.push({ productId, message: 'Producto no encontrado' }); continue; }
+      if (product.visible === false || product.sellhubPublished === false) { issues.push({ productId, message: 'Producto no disponible' }); continue; }
+      const stock = Number(product.unidades ?? product.stock ?? product.existencia ?? product.cantidad ?? NaN);
+      if (Number.isFinite(stock) && stock < qty) {
+        issues.push({ productId, message: `Stock insuficiente (disponible: ${stock})`, available: stock, title: product.title });
+      }
+      const basePrice = Number(product.price ?? 0);
+      const oferta = product.enOferta && Number(product.ofertaPorcentaje) > 0;
+      const unitPrice = oferta ? +(basePrice * (1 - Number(product.ofertaPorcentaje) / 100)).toFixed(2) : +basePrice.toFixed(2);
+      subtotal += unitPrice * qty;
+      normalizedItems.push({
+        productId,
+        title: String(product.title || raw.title || ''),
+        price: unitPrice,
+        quantity: qty,
+        image: String(product.imageThumb || product.image || raw.image || ''),
+        ...(colorId ? { colorId } : {}),
+        ...(colorNombre ? { colorNombre } : {}),
+        ...(product.productGroupId ? { productGroupId: String(product.productGroupId), variantId: String(product.id), variantLabel: String(product.variantLabel || colorNombre || '') } : {}),
+        ...(product.source ? { source: product.source } : {}),
+        ...(product.externalCode || product.sellhubCodigo ? { externalCode: String(product.externalCode || product.sellhubCodigo) } : {}),
+        ...(product.codigo ? { codigo: String(product.codigo) } : {}),
+      });
+    }
+    if (issues.length > 0) { res.status(409).json({ error: 'No se pudo validar el pedido', details: issues }); return; }
+
+    const safeShipping = Number.isFinite(Number(shippingRef)) && Number(shippingRef) >= 0 ? +Number(shippingRef).toFixed(2) : 0;
+    const iva = +(subtotal * 0.16).toFixed(2);
+    const computedTotal = +(subtotal + iva + safeShipping).toFixed(2);
+    const clientTotal = +Number(total).toFixed(2);
+    if (Math.abs(computedTotal - clientTotal) > 0.05) {
+      res.status(409).json({ error: 'El total del pedido cambió. Actualiza tu carrito e intenta de nuevo.', details: [{ message: `Total esperado ${computedTotal.toFixed(2)}, recibido ${clientTotal.toFixed(2)}` }] });
       return;
     }
 
-    if (!items || items.length === 0) {
-      res.status(400).json({ error: 'El pedido debe tener productos' });
-      return;
+    const decremented: Array<{ productId: string; qty: number; decField: string|null; hadStockMirror: boolean; hadExistenciaMirror: boolean }> = [];
+    for (const item of normalizedItems) {
+      const product = await productsCol.findOne({ id: item.productId });
+      const stock = Number(product?.unidades ?? product?.stock ?? product?.existencia ?? product?.cantidad ?? NaN);
+      if (Number.isFinite(stock)) {
+        const inc: any = { purchases: item.quantity };
+        const filter: any = { id: item.productId };
+        const decField = product.unidades !== undefined ? 'unidades' : (product.stock !== undefined ? 'stock' : (product.existencia !== undefined ? 'existencia' : (product.cantidad !== undefined ? 'cantidad' : null)));
+        const hadStockMirror = product.unidades !== undefined && product.stock !== undefined && decField !== 'stock';
+        const hadExistenciaMirror = product.unidades !== undefined && product.existencia !== undefined && decField !== 'existencia';
+        if (decField) {
+          inc[decField] = -item.quantity;
+          filter[decField] = { $gte: item.quantity };
+          if (hadStockMirror) inc.stock = -item.quantity;
+          if (hadExistenciaMirror) inc.existencia = -item.quantity;
+        }
+        const dec = await productsCol.updateOne(filter, { $inc: inc });
+        if (!dec.matchedCount) {
+          // rollback previous decrements
+          for (const d of decremented.reverse()) {
+            const rinc: any = { purchases: -d.qty };
+            if (d.decField) rinc[d.decField] = d.qty;
+            if (d.hadStockMirror) rinc.stock = (rinc.stock || 0) + d.qty;
+            if (d.hadExistenciaMirror) rinc.existencia = (rinc.existencia || 0) + d.qty;
+            await productsCol.updateOne({ id: d.productId }, { $inc: rinc, $set: { estado: 'disponible' } }).catch(() => {});
+          }
+          res.status(409).json({ error: 'Stock insuficiente', details: [{ productId: item.productId, title: item.title, message: 'Stock insuficiente al confirmar' }] }); return;
+        }
+        decremented.push({ productId: item.productId, qty: item.quantity, decField, hadStockMirror, hadExistenciaMirror });
+        if (decField) await productsCol.updateOne({ id: item.productId, [decField]: { $lte: 0 } }, { $set: { estado: 'agotado' } }).catch(() => {});
+      } else {
+        await productsCol.updateOne({ id: item.productId }, { $inc: { purchases: item.quantity } }).catch(() => {});
+      }
     }
 
-    const newOrder: Order = {
-      id: Date.now().toString(),
-      userId,
-      items,
-      total,
-      nombre,
-      cedula,
-      telefono,
-      direccion,
-      // Google Maps fields
-      placeId: placeId || '',
-      direccionCompleta: direccionCompleta || direccion,
-      ...(typeof latitud === 'number' && !Number.isNaN(latitud) ? { latitud } : {}),
-      ...(typeof longitud === 'number' && !Number.isNaN(longitud) ? { longitud } : {}),
-      metodoPago,
-      referencia,
-      fotoComprobante: fotoComprobante || '',
-      bancoEmisor: bancoEmisor || '',
-      cedulaTitular: cedulaTitular || '',
-      correo: correo || '',
+    const method = String(metodoPago || '');
+    const resolvedPaymentStatus = paymentStatus || (method === 'efectivo' ? 'contra_entrega' : 'pendiente');
+    const newOrder: any = {
+      id: Date.now().toString(), userId, items: normalizedItems,
+      subtotal: +subtotal.toFixed(2), iva, shippingRef: safeShipping, shippingLabel: shippingLabel || '',
+      total: computedTotal, nombre, cedula, telefono, direccion,
+      placeId: placeId || '', direccionCompleta: direccionCompleta || direccion,
+      latitud, longitud,
+      metodoPago: method, paymentStatus: resolvedPaymentStatus,
+      ...(resolvedPaymentStatus === 'pagado' ? { paidAt: new Date() } : {}),
+      referencia: referencia || '', fotoComprobante: fotoComprobante || '',
+      bancoEmisor: bancoEmisor || '', cedulaTitular: cedulaTitular || '', correo: correo || '',
+      ...(idem ? { idempotencyKey: idem } : {}),
+      deliveryType: deliveryType || 'express', scheduledFor: scheduledFor || '',
       status: 'pendiente',
-      historial: [
-        {
-          status: 'pendiente',
-          fecha: new Date(),
-          observaciones: 'Pedido recibido, esperando confirmación',
-        },
-      ],
-      createdAt: new Date(),
-      updatedAt: new Date(),
+      historial: [{ status: 'pendiente', fecha: new Date(), observaciones: 'Pedido recibido, esperando confirmación' }],
+      createdAt: new Date(), updatedAt: new Date(),
     };
 
-    await database.getCollection<Order>('orders').insertOne(newOrder);
-
-    for (const item of newOrder.items) {
-      const pid = String(item.productId);
-      database.getCollection('products').updateOne(
-        { id: pid },
-        { $inc: { purchases: Number(item.quantity || 1) } }
-      ).catch(() => {});
+    try {
+      await ordersCol.insertOne(newOrder);
+    } catch (insertErr) {
+      for (const d of decremented.reverse()) {
+        const rinc: any = { purchases: -d.qty };
+        if (d.decField) rinc[d.decField] = d.qty;
+        if (d.hadStockMirror) rinc.stock = (rinc.stock || 0) + d.qty;
+        if (d.hadExistenciaMirror) rinc.existencia = (rinc.existencia || 0) + d.qty;
+        await productsCol.updateOne({ id: d.productId }, { $inc: rinc, $set: { estado: 'disponible' } }).catch(() => {});
+      }
+      throw insertErr;
     }
-
     const io = req.app.get('io');
-    if (io) {
-      emitirNotificacionCompra(io, newOrder);
-    }
-
+    if (io) { emitirNotificacionCompra(io, newOrder); emitOrderEvent(io, 'pedido-creado', { orderId: newOrder.id, userId, status: newOrder.status }); }
     res.status(201).json(newOrder);
-  } catch (error) {
+  } catch (error: any) {
+    if (error?.code === 11000) {
+      const userId = req.user?.userId;
+      const key = String(req.body?.idempotencyKey || '').trim();
+      if (userId && key) {
+        const existing = await database.getCollection<Order>('orders').findOne({ userId, idempotencyKey: key } as any).catch(() => null);
+        if (existing) { res.status(200).json(existing); return; }
+      }
+    }
     console.error('Error creating order:', error);
     res.status(500).json({ error: 'Error al crear pedido' });
   }
 });
 
-router.put('/:id/status', authenticateToken, async (req: Request, res: Response) => {
+router.put('/:id/status', authenticateToken, validateBody({ status:{required:true,type:'string',enum:['confirmar','pendiente','procesando','procesado','enviado','entregado','cancelado']}, observaciones:{type:'string',maxLength:500} }), async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const { status, observaciones } = req.body;
-    const usuario = req.user?.nombre || req.user?.username || req.user?.email || 'Sistema';
-
-    if (!status) {
-      res.status(400).json({ error: 'Estado requerido' });
-      return;
-    }
-
-    const validStatuses: OrderStatus[] = ['confirmar', 'pendiente', 'procesando', 'procesado', 'enviado', 'entregado', 'cancelado'];
-    if (!validStatuses.includes(status)) {
-      res.status(400).json({ error: 'Estado inválido' });
-      return;
-    }
-
+    const { status, observaciones } = req.body as { status: OrderStatus; observaciones?: string };
     const order = await database.getCollection<Order>('orders').findOne({ id });
+    if (!order) { res.status(404).json({ error: 'Pedido no encontrado' }); return; }
 
-    if (!order) {
-      res.status(404).json({ error: 'Pedido no encontrado' });
-      return;
-    }
+    const check = await canManageOrderStatus(req, order, status);
+    if (!check.ok) { res.status(check.code || 403).json({ error: check.error }); return; }
+    const actor = check.user;
+    const usuario = actor?.nombreCompleto || actor?.username || actor?.email || 'Sistema';
 
-    // Validación: si el estado es "entregado", debe tener facturaImage
     if (status === 'entregado' && !order.facturaImage) {
-      res.status(400).json({ error: 'Debe subir una factura antes de marcar el pedido como entregado' });
+      res.status(400).json({ error: 'Debe subir una factura/evidencia antes de marcar el pedido como entregado' });
       return;
     }
 
-    const statusLabels: Record<OrderStatus, string> = {
-      confirmar: 'Esperando confirmación',
-      pendiente: 'Pedido recibido',
-      procesando: 'Pedido en proceso',
-      procesado: 'Pedido aceptado por repartidor',
-      enviado: 'Pedido enviado',
-      entregado: 'Pedido entregado',
-      cancelado: 'Pedido cancelado',
+    const statusLabels: Record<string, string> = {
+      confirmar: 'Esperando confirmación', pendiente: 'Pedido recibido', procesando: 'Pedido en proceso', procesado: 'Pedido aceptado por repartidor', enviado: 'Pedido enviado', entregado: 'Pedido entregado', cancelado: 'Pedido cancelado',
     };
 
-    const validStatus = status as OrderStatus;
-    const updatedHistorial = [
-      ...order.historial,
-      {
-        status: validStatus,
-        fecha: new Date(),
-        observaciones: observaciones || statusLabels[validStatus],
-      },
-    ];
+    const updatedHistorial = [...(order.historial || []), { status, fecha: new Date(), observaciones: observaciones || statusLabels[status] }];
+    const setData: any = { status, historial: updatedHistorial, updatedAt: new Date() };
+
+    // Restock once if cancelled after stock may have been decremented
+    if (status === 'cancelado' && order.status !== 'cancelado' && !(order as any).stockRestored) {
+      const productsCol = database.getCollection<any>('products');
+      for (const item of order.items || []) {
+        const product = await productsCol.findOne({ id: String(item.productId) });
+        if (!product) continue;
+          const inc: any = { purchases: -Number(item.quantity || 0) };
+          const q = Number(item.quantity || 0);
+          if (product.unidades !== undefined) inc.unidades = q;
+          if (product.stock !== undefined) inc.stock = q;
+          if (product.existencia !== undefined) inc.existencia = q;
+          if (product.cantidad !== undefined) inc.cantidad = q;
+          await productsCol.updateOne({ id: String(item.productId) }, { $inc: inc, $set: { estado: 'disponible' } }).catch(() => {});
+      }
+      setData.stockRestored = true;
+      setData.stockRestoredAt = new Date();
+    }
 
     const result = await database.getCollection<Order>('orders').findOneAndUpdate(
       { id },
-      {
-        $set: {
-          status: validStatus,
-          historial: updatedHistorial,
-          updatedAt: new Date(),
-        },
-      },
+      { $set: setData },
       { returnDocument: 'after' }
     );
 
-    await crearRegistro(database, 'Modificación', 'Pedidos', `Pedido #${id.slice(-8)} cambió a: ${statusLabels[validStatus]}`, { pedidoId: id, estadoAnterior: order.status, estadoNuevo: validStatus, observaciones }, usuario);
-
+    await crearRegistro(database, 'Modificación', 'Pedidos', `Pedido #${id.slice(-8)} cambió a: ${statusLabels[status]}`, { pedidoId: id, estadoAnterior: order.status, estadoNuevo: status, observaciones }, usuario);
+    const io = req.app.get('io');
+    if (io) io.emit('pedido-estado-cambiado', { orderId: id, status, previousStatus: order.status, actorId: actor?.id || null });
     res.json(result);
   } catch (error) {
     console.error('Error updating order status:', error);
@@ -305,7 +403,7 @@ router.put('/:id/status', authenticateToken, async (req: Request, res: Response)
   }
 });
 
-router.put('/:id/cancel-authorize', authenticateToken, async (req: Request, res: Response) => {
+router.put('/:id/cancel-authorize', authenticateToken, validateBody({ motivo:{required:true,type:'string',minLength:3,maxLength:500}, claveSupervisor:{required:true,type:'string',minLength:2,maxLength:120} }), async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const { motivo, claveSupervisor } = req.body;
@@ -346,22 +444,43 @@ router.put('/:id/cancel-authorize', authenticateToken, async (req: Request, res:
       },
     ];
 
+    const cancelSet: any = {
+      status: 'cancelado',
+      historial: updatedHistorial,
+      autorizadoPor: supervisor.id,
+      autorizadoNombre: supervisorNombre,
+      cancelReason: String(motivo),
+      cancelledAt: new Date(),
+      updatedAt: new Date(),
+    };
+    if (!(order as any).stockRestored) {
+      const productsCol = database.getCollection<any>('products');
+      for (const item of order.items || []) {
+        const product = await productsCol.findOne({ id: String(item.productId) });
+        if (!product) continue;
+          const inc: any = { purchases: -Number(item.quantity || 0) };
+          const q = Number(item.quantity || 0);
+          if (product.unidades !== undefined) inc.unidades = q;
+          if (product.stock !== undefined) inc.stock = q;
+          if (product.existencia !== undefined) inc.existencia = q;
+          if (product.cantidad !== undefined) inc.cantidad = q;
+          await productsCol.updateOne({ id: String(item.productId) }, { $inc: inc, $set: { estado: 'disponible' } }).catch(() => {});
+      }
+      cancelSet.stockRestored = true;
+      cancelSet.stockRestoredAt = new Date();
+    }
+
     const result = await database.getCollection<Order>('orders').findOneAndUpdate(
-      { id },
-      {
-        $set: {
-          status: 'cancelado',
-          historial: updatedHistorial,
-          autorizadoPor: supervisor.id,
-          autorizadoNombre: supervisorNombre,
-          updatedAt: new Date(),
-        },
-      },
+      { id, status: { $ne: 'cancelado' } as any },
+      { $set: cancelSet },
       { returnDocument: 'after' }
     );
+    if (!result) { res.status(409).json({ error: 'El pedido ya fue cancelado' }); return; }
 
     await crearRegistro(database, 'Cancelación', 'Pedidos', `Pedido #${id.slice(-8)} cancelado por ${supervisorNombre}`, { pedidoId: id, motivo, supervisorId: supervisor.id }, usuario);
 
+    const io = req.app.get('io');
+    emitOrderEvent(io, 'pedido-estado-cambiado', { orderId: id, status: 'cancelado', previousStatus: order.status, actorId: req.user?.userId || null, order: result });
     res.json(result);
   } catch (error) {
     console.error('Error canceling order:', error);
@@ -369,7 +488,7 @@ router.put('/:id/cancel-authorize', authenticateToken, async (req: Request, res:
   }
 });
 
-router.put('/:id/factura', authenticateToken, async (req: Request, res: Response) => {
+router.put('/:id/factura', authenticateToken, validateBody({ facturaImage:{required:true,type:'string',minLength:10,maxLength:20000000} }), async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const { facturaImage } = req.body;
@@ -386,12 +505,10 @@ router.put('/:id/factura', authenticateToken, async (req: Request, res: Response
       return;
     }
 
-    // Solo usuarios con permisos de admin/root pueden subir facturas
-    const user = await database.getCollection('users').findOne({ id: req.user?.userId });
-    if (!user || (user.rol !== 'root' && user.rol !== 'admin')) {
-      res.status(403).json({ error: 'No tiene permisos para subir facturas' });
-      return;
-    }
+    const actor = await getAuthUser(req.user?.userId);
+    const admin = isAdminRole(actor);
+    const deliveryOwner = actor?.rol === 'repartidor' && actor?.deliveryPersonId && actor.deliveryPersonId === order.deliveryPersonId;
+    if (!admin && !deliveryOwner) { res.status(403).json({ error: 'No tiene permisos para subir facturas' }); return; }
 
     const result = await database.getCollection<Order>('orders').findOneAndUpdate(
       { id },
@@ -404,8 +521,10 @@ router.put('/:id/factura', authenticateToken, async (req: Request, res: Response
       { returnDocument: 'after' }
     );
 
-    await crearRegistro(database, 'Actualización', 'Pedidos', `Factura subida para pedido #${id.slice(-8)}`, { pedidoId: id }, user.nombre || user.username || 'Sistema');
+    await crearRegistro(database, 'Actualización', 'Pedidos', `Factura subida para pedido #${id.slice(-8)}`, { pedidoId: id }, actor?.nombreCompleto || actor?.username || actor?.email || 'Sistema');
 
+    const io = req.app.get('io');
+    if (io) io.emit('pedido-factura-subida', { orderId: id, actorId: req.user?.userId || null });
     res.json(result);
   } catch (error) {
     console.error('Error uploading factura:', error);
@@ -413,45 +532,62 @@ router.put('/:id/factura', authenticateToken, async (req: Request, res: Response
   }
 });
 
-router.put('/:id/assign-delivery', authenticateToken, async (req: Request, res: Response) => {
+router.put('/:id/assign-delivery', authenticateToken, validateBody({ deliveryPersonId:{required:true,type:'string',minLength:1,maxLength:120}, deliveryPersonName:{type:'string',maxLength:200}, motivo:{type:'string',maxLength:500} }), async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const { deliveryPersonId, deliveryPersonName } = req.body;
-
-    if (!deliveryPersonId || !deliveryPersonName) {
-      res.status(400).json({ error: 'ID y nombre del repartidor son requeridos' });
-      return;
-    }
-
+    const { deliveryPersonId, deliveryPersonName, motivo } = req.body as any;
     const order = await database.getCollection<Order>('orders').findOne({ id });
+    if (!order) { res.status(404).json({ error: 'Pedido no encontrado' }); return; }
+    const actor = await getAuthUser(req.user?.userId);
+    if (!isAdminRole(actor)) { res.status(403).json({ error: 'Solo admin puede asignar repartidor' }); return; }
+    if (['entregado', 'cancelado'].includes(order.status)) { res.status(409).json({ error: 'No se puede asignar/reasignar repartidor a un pedido cerrado' }); return; }
 
-    if (!order) {
-      res.status(404).json({ error: 'Pedido no encontrado' });
-      return;
-    }
-
-    const result = await database.getCollection<Order>('orders').findOneAndUpdate(
-      { id },
-      {
-        $set: {
-          deliveryPersonId,
-          deliveryPersonName,
-          updatedAt: new Date(),
-        },
-      },
-      { returnDocument: 'after' }
-    );
-
-    const usuario = req.user?.nombre || req.user?.username || req.user?.email || 'Sistema';
-    await crearRegistro(database, 'Asignación', 'Pedidos', `Repartidor asignado a pedido #${id.slice(-8)}: ${deliveryPersonName}`, { pedidoId: id, deliveryPersonId, deliveryPersonName }, usuario);
-
+    const prev = order.deliveryPersonId || '';
+    const isReassign = !!prev && prev !== String(deliveryPersonId);
+    if (isReassign && !String(motivo || '').trim()) { res.status(400).json({ error: 'Indica motivo de reasignación' }); return; }
+    const now = new Date();
+    const update: any = {
+      deliveryPersonId: String(deliveryPersonId),
+      deliveryPersonName: String(deliveryPersonName || ''),
+      assignedAt: order.assignedAt || now,
+      reassignedAt: isReassign ? now : (order as any).reassignedAt,
+      updatedAt: now,
+    };
+    if (!['procesando','procesado','enviado','entregado','incidencia'].includes(order.status)) update.status = 'procesando';
+    const obs = isReassign ? `Reasignado a ${deliveryPersonName || deliveryPersonId}. Motivo: ${String(motivo).trim()}` : `Asignado a ${deliveryPersonName || deliveryPersonId}`;
+    const historial = [...(order.historial || []), { status: update.status || order.status, fecha: now, observaciones: obs }];
+    update.historial = historial;
+    const result = await database.getCollection<Order>('orders').findOneAndUpdate({ id }, { $set: update }, { returnDocument: 'after' });
+    await crearRegistro(database, isReassign ? 'Reasignación' : 'Asignación', 'Pedidos', `Pedido #${id.slice(-8)} ${isReassign ? 'reasignado' : 'asignado'} a ${deliveryPersonName || deliveryPersonId}`, { pedidoId: id, from: prev, to: deliveryPersonId, motivo: motivo || '' }, actor?.nombreCompleto || actor?.username || 'Sistema');
+    emitOrderEvent(req.app.get('io'), 'pedido-asignado', { orderId: id, status: result?.status || order.status, previousStatus: order.status, deliveryPersonId, deliveryPersonName, reassigned: isReassign, actorId: actor?.id || null, order: result });
     res.json(result);
   } catch (error) {
-    console.error('Error assigning delivery person:', error);
+    console.error('Error assigning delivery:', error);
     res.status(500).json({ error: 'Error al asignar repartidor' });
   }
 });
 
+router.put('/:id/incident', authenticateToken, validateBody({ type:{required:true,type:'string',enum:['cliente_ausente','direccion_incorrecta','rechazo','danado','otro']}, reason:{required:true,type:'string',minLength:3,maxLength:500}, note:{type:'string',maxLength:500}, photo:{type:'string',maxLength:20000000}, resolution:{type:'string',enum:['reprogramar','devolver','cancelar']} }), async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { type, reason, note, photo, resolution } = req.body;
+    const order = await database.getCollection<Order>('orders').findOne({ id });
+    if (!order) { res.status(404).json({ error: 'Pedido no encontrado' }); return; }
+    const check = await canManageOrderStatus(req, order, 'incidencia' as any);
+    if (!check.ok) { res.status(check.code || 403).json({ error: check.error }); return; }
+    const actor = check.user;
+    const now = new Date();
+    const incident = { type, reason, note: note || '', photo: photo || '', reportedBy: actor?.id || '', reportedAt: now, ...(resolution ? { resolution } : {}) };
+    const historial = [...(order.historial || []), { status: 'incidencia' as any, fecha: now, observaciones: `Incidencia: ${reason}` }];
+    const result = await database.getCollection<Order>('orders').findOneAndUpdate({ id }, { $set: { status: 'incidencia', incident, historial, updatedAt: now } }, { returnDocument: 'after' });
+    await crearRegistro(database, 'Incidencia', 'Pedidos', `Pedido #${id.slice(-8)} reportó incidencia: ${reason}`, { pedidoId: id, incident }, actor?.nombreCompleto || actor?.username || 'Sistema');
+    emitOrderEvent(req.app.get('io'), 'pedido-incidencia', { orderId: id, status: 'incidencia', previousStatus: order.status, incident, actorId: actor?.id || null, order: result });
+    res.json(result);
+  } catch (error) {
+    console.error('Error reporting incident:', error);
+    res.status(500).json({ error: 'Error al reportar incidencia' });
+  }
+});
 router.delete('/:id', authenticateToken, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -464,8 +600,8 @@ router.delete('/:id', authenticateToken, async (req: Request, res: Response) => 
       return;
     }
 
-    if (order.status !== 'confirmar') {
-      res.status(400).json({ error: 'Solo se pueden eliminar pedidos en espera de confirmación' });
+    if (!['confirmar','pendiente'].includes(order.status)) {
+      res.status(400).json({ error: 'Solo se pueden eliminar pedidos antes de ser procesados' });
       return;
     }
 
@@ -508,20 +644,24 @@ router.put('/:id/accept', authenticateToken, async (req: Request, res: Response)
       return;
     }
 
-    // Only accept orders in 'procesando' status
-    if (order.status !== 'procesando') {
+    if (!['procesando'].includes(order.status)) {
       res.status(400).json({ error: 'Solo se pueden aceptar pedidos en estado procesando' });
       return;
     }
+    if (order.deliveryPersonId && order.deliveryPersonId !== user.deliveryPersonId) {
+      res.status(403).json({ error: 'Este pedido ya está asignado a otro repartidor' });
+      return;
+    }
 
-    const statusLabels: Record<OrderStatus, string> = {
+    const statusLabels: Record<string, string> = {
       confirmar: 'Esperando confirmación',
       pendiente: 'Pedido recibido',
       procesando: 'Pedido en proceso',
       procesado: 'Pedido aceptado por repartidor',
-      enviado: 'Pedido enviado',
+      enviado: 'Pedido en camino',
       entregado: 'Pedido entregado',
       cancelado: 'Pedido cancelado',
+      incidencia: 'Incidencia reportada',
     };
 
     const updatedHistorial = [

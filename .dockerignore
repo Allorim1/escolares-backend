@@ -1,4 +1,7 @@
 node_modules
 dist
-.env
-*.log
+.git
+.dockerignore
+uploads/
+src/uploads/
+dist/uploads/

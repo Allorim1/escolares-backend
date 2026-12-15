@@ -4,28 +4,34 @@ import { UserSession } from '../models';
 
 const sessionMap = new Map<string, string>();
 
+// Debe coincidir con la duración del accessToken (ver jwtConfig.generateTokens)
+export const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
 export const trackSession = (req: Request, res: Response, next: NextFunction): void => {
-  const user = (req as any).user as { userId?: string; email?: string; rol?: string } | undefined;
+  const user = (req as any).user as { userId?: string; email?: string; rol?: string; sessionId?: string } | undefined;
   if (!user?.userId) {
     next();
     return;
   }
 
-  const sessionId = req.cookies?.accessToken
-    ? `sess_${Buffer.from(req.cookies.accessToken).toString('base64').slice(0, 32)}`
-    : req.headers.authorization
-      ? `sess_${Buffer.from(req.headers.authorization.replace('Bearer ', '')).toString('base64').slice(0, 32)}`
-      : `sess_${Date.now()}_${Math.random().toString(36).substring(2, 15)}`;
+  // authenticateToken (que corre antes en la cadena de middlewares) ya
+  // calculó el sessionId real del token; lo reutilizamos en vez de
+  // recalcularlo para no divergir del id bajo el que se creó la sesión.
+  const sessionId =
+    (req as any).sessionId || user.sessionId || `sess_${Date.now()}_${Math.random().toString(36).substring(2, 15)}`;
 
   sessionMap.set(user.userId, sessionId);
   (req as any).sessionId = sessionId;
 
-  updateSessionInBackground(user.userId, sessionId, user, req);
+  touchSessionActivity(user.userId, sessionId, user, req);
 
   next();
 };
 
-const updateSessionInBackground = async (
+// Actualiza lastActive/IP/dispositivo de la sesión asociada a este request.
+// Se llama en cada request autenticado (ver authenticateToken) para que
+// "última actividad" refleje uso real y no solo el momento del login.
+export const touchSessionActivity = async (
   userId: string,
   sessionId: string,
   user: { userId?: string; email?: string; rol?: string },
@@ -53,6 +59,10 @@ const updateSessionInBackground = async (
             browser,
             os,
             active: true,
+            // Ventana deslizante: mientras haya actividad, la sesión se mantiene
+            // vigente; también rellena expiresAt en sesiones creadas antes de
+            // que este campo existiera.
+            expiresAt: new Date(Date.now() + SESSION_TTL_MS),
           },
         },
       );
@@ -71,6 +81,7 @@ const updateSessionInBackground = async (
         active: true,
         createdAt: new Date(),
         lastActive: new Date(),
+        expiresAt: new Date(Date.now() + SESSION_TTL_MS),
       };
       await sessionsCollection.insertOne(newSession);
     }
@@ -148,6 +159,7 @@ export const createSessionRecord = async (
         active: true,
         createdAt: new Date(),
         lastActive: new Date(),
+        expiresAt: new Date(Date.now() + SESSION_TTL_MS),
       };
       await sessionsCollection.insertOne(newSession);
     }

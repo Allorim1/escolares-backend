@@ -7,7 +7,6 @@ import helmet from 'helmet';
 import swaggerJsdoc from 'swagger-jsdoc';
 import swaggerUi from 'swagger-ui-express';
 import cookieParser from 'cookie-parser';
-import rateLimit from 'express-rate-limit';
 import { database } from './config/database';
 import { swaggerConfig } from './config/swagger';
 import { authenticateToken } from './middlewares/auth.middleware';
@@ -28,7 +27,6 @@ import homeRoutes from './routes/home.routes';
 import ordersRoutes from './routes/orders.routes';
 import rolesRoutes from './routes/roles.routes';
 import chatRoutes from './routes/chat.routes';
-import cierreCajaRoutes from './routes/cierre-caja.routes';
 import categoriasRoutes from './routes/categorias.routes';
 import ratingsRoutes from './routes/ratings.routes';
 import productCategoriasRoutes from './routes/product-categorias.routes';
@@ -37,19 +35,35 @@ import redesSocialesRoutes from './routes/redes-sociales.routes';
 import noticiasRoutes from './routes/noticias.routes';
 import tasasGuardadasRoutes from './routes/tasas-guardadas.routes';
 import cotizacionesRoutes from './routes/cotizaciones.routes';
-import notasEntregaRoutes from './routes/notas-entrega.routes';
 import comprasHistorialRoutes from './routes/compras-historial.routes';
 import estadisticasRoutes from './routes/estadisticas.routes';
 import recordatoriosRoutes from './routes/recordatorios.routes';
 import orderMessagesRoutes from './routes/order-messages.routes';
 import supervisoresRoutes from './routes/supervisores.routes';
+import invProductosRoutes from './routes/inv-productos.routes';
+import invGrupos1Routes from './routes/inv-grupos1.routes';
+import creditosRoutes from './routes/creditos.routes';
+import creditosAdminRoutes from './routes/creditos-admin.routes';
+import whatsappRoutes from './routes/whatsapp.routes';
+import { registrarSocketWhatsApp } from './services/whatsapp-inbox.service';
+import autorizacionesRoutes, { registrarAutorizaciones } from './routes/autorizaciones.routes';
+import catalogoWebRoutes from './routes/catalogo-web.routes';
+import pagoQrRoutes from './routes/pago-qr.routes';
+import multitiendaRoutes from './routes/multitienda.routes';
+import aegisRoutes from './routes/aegis.routes';
 
 const app: Express = express();
 const PORT = process.env.PORT || 3000;
 
 // Trust proxy for proper IP detection behind Nginx reverse proxy
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '50mb' })); 
+app.use(express.json({
+  limit: '50mb',
+  // El webhook de WhatsApp necesita el cuerpo crudo para validar la firma X-Hub-Signature-256.
+  verify: (req, _res, buf) => {
+    if ((req as Request).url?.startsWith('/api/redes-sociales/webhook/whatsapp')) (req as any).rawBody = buf;
+  },
+}));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
 const swaggerSpec = swaggerJsdoc(swaggerConfig);
@@ -83,18 +97,29 @@ const CACHE_TTL = 300;
 
 // Create HTTP server
 const httpServer = http.createServer(app);
+// Origen de las apps Capacitor (Android: https://localhost, iOS: capacitor://localhost).
+// Con WebSocket bloqueado por el proxy, socket.io va por polling (XHR), que sí pasa por
+// CORS: sin estos orígenes las apps móviles (p. ej. ion/escolares-pro) no conectan.
+const ORIGENES_APPS_MOVILES = ['https://localhost', 'http://localhost', 'capacitor://localhost'];
 const io = new Server(httpServer, {
   cors: {
-    origin: process.env.ALLOWED_ORIGINS 
-      ? process.env.ALLOWED_ORIGINS.split(',')
-      : ['http://localhost:4200', 'http://localhost:3000', 'https://test.escolaresonline.com', 'https://escolaresonline.com'],
+    origin: [
+      ...(process.env.ALLOWED_ORIGINS
+        ? process.env.ALLOWED_ORIGINS.split(',').map((o) => o.trim())
+        : ['http://localhost:4200', 'http://localhost:3000', 'https://test.escolaresonline.com', 'https://escolaresonline.com']),
+      ...ORIGENES_APPS_MOVILES,
+    ],
     methods: ['GET', 'POST']
   },
-  transports: ['websocket']
+  // 'polling' (HTTP) como respaldo: si el proxy/balanceador que termina el HTTPS delante
+  // del servidor no deja pasar el upgrade a WebSocket, el tiempo real sigue funcionando
+  // por peticiones HTTP normales. Los clientes que piden solo 'websocket' no cambian.
+  transports: ['polling', 'websocket']
 });
 
 // Attach io to app for access in routes
 app.set('io', io);
+(global as any).__opencode_app = app;
 
 // Initialize global SSE clients
 (global as any).sseClients = new Set();
@@ -142,7 +167,20 @@ io.on('connection', (socket) => {
     socket.leave(`order-messages-${orderId}`);
     console.log(`Usuario salió de la sala de mensajes del pedido ${orderId}`);
   });
+
+  // Centro de ayuda: chat de un ticket (app y panel) y lista de tickets del panel admin.
+  // Solo reciben el aviso 'ticket-actualizado' con el id (ver tickets-realtime.service).
+  socket.on('join-ticket-room', (ticketId) => socket.join(`ticket-${ticketId}`));
+  socket.on('leave-ticket-room', (ticketId) => socket.leave(`ticket-${ticketId}`));
+  socket.on('join-tickets-admin-room', () => socket.join('tickets-admin'));
+  socket.on('leave-tickets-admin-room', () => socket.leave('tickets-admin'));
 });
+
+// Empresas > WhatsApp: sala autenticada con los mensajes en tiempo real.
+registrarSocketWhatsApp(io);
+
+// App de supervisores (ion/escolares-pro): namespace /autorizaciones.
+registrarAutorizaciones(io);
 
 const cacheGet = async (key: string): Promise<string | null> => {
   if (!redis) return null;
@@ -172,20 +210,41 @@ const cacheDelete = async (key: string): Promise<void> => {
 const cacheDeletePattern = async (pattern: string): Promise<void> => {
   if (!redis) return;
   try {
-    const keys = await redis.keys(pattern);
-    if (keys.length > 0) {
-      await redis.del(...keys);
-    }
+    let cursor = '0';
+    do {
+      const [nextCursor, keys] = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', 100);
+      cursor = nextCursor;
+      if (keys.length > 0) {
+        await redis.del(...keys);
+      }
+    } while (cursor !== '0');
   } catch (e) {}
 };
+app.set('cacheDeletePattern', cacheDeletePattern);
 
 const withCache = (ttl: number = CACHE_TTL) => {
   return async (req: Request, res: ExpressResponse, next: () => void) => {
     if (req.method !== 'GET') return next();
     
     const path = req.path;
-    if (path.includes('/users') || path.includes('/profile')) return next();
-    
+    // Opt-in conservador: no cachear peticiones autenticadas ni rutas sensibles/en tiempo real.
+    // Para cachear datos específicos por usuario habría que incluir identidad en la key.
+    const hasAuth = Boolean(req.headers.authorization || req.cookies?.accessToken);
+    if (hasAuth) return next();
+    if (
+      path.includes('/users') ||
+      path.includes('/profile') ||
+      path.includes('/creditos') ||
+      path.includes('/whatsapp') ||
+      path.startsWith('/api/auth') ||
+      path.startsWith('/api/orders') ||
+      path.startsWith('/api/autorizaciones') ||
+      path.startsWith('/api/multitienda') ||
+      path.startsWith('/api/aegis') ||
+      path.startsWith('/api/catalogo-web/caja') ||
+      path.startsWith('/api/pago-qr')
+    ) return next();
+
     const cacheKey = `req:${req.originalUrl}`;
     const cached = await cacheGet(cacheKey);
     if (cached) {
@@ -205,67 +264,59 @@ const withCache = (ttl: number = CACHE_TTL) => {
   };
 };
 
-const invalidateCache = (req: Request, res: ExpressResponse, next: () => void) => {
+// Cualquier escritura invalida la cache de su módulo (/api/<modulo>*). Antes había una lista
+// fija de módulos y los que faltaban (cotizaciones, tasas-guardadas, compras...) seguían
+// sirviendo la lista vieja durante todo el TTL después de crear/editar/eliminar.
+// Se borra antes del handler y otra vez al terminar la respuesta, porque un GET que llegue
+// mientras se escribe en la BD podría volver a cachear los datos viejos.
+const invalidateCache = async (req: Request, res: ExpressResponse, next: () => void) => {
   if (['POST', 'PUT', 'DELETE', 'PATCH'].includes(req.method)) {
-    const path = req.path;
-    
-    if (path.includes('/products')) {
-      cacheDeletePattern('req:/api/products*');
-    } else if (path.includes('/marcas')) {
-      cacheDeletePattern('req:/api/marcas*');
-    } else if (path.includes('/lineas')) {
-      cacheDeletePattern('req:/api/lineas*');
-    } else if (path.includes('/ofertas')) {
-      cacheDeletePattern('req:/api/ofertas*');
-    } else if (path.includes('/home')) {
-      cacheDeletePattern('req:/api/home*');
-    } else if (path.includes('/roles')) {
-      cacheDeletePattern('req:/api/roles*');
-    } else if (path.includes('/manuales')) {
-      cacheDeletePattern('req:/api/manuales*');
-    } else if (path.includes('/notas-entrega')) {
-      cacheDeletePattern('req:/api/notas-entrega*');
-    } else if (path.includes('/supervisores')) {
-      cacheDeletePattern('req:/api/supervisores*');
+    const modulo = req.path.match(/^\/api\/([^/]+)/)?.[1];
+    if (modulo) {
+      const pattern = `req:/api/${modulo}*`;
+      await cacheDeletePattern(pattern);
+      res.on('finish', () => {
+        cacheDeletePattern(pattern);
+      });
     }
   }
   next();
 };
 
-const generalLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  limit: 100,
-  message: { error: 'Demasiadas solicitudes, intente más tarde' },
-  standardHeaders: true,
-  legacyHeaders: false,
-});
-
-const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  limit: 10,
-  skipSuccessfulRequests: true,
-  message: { error: 'Demasiados intentos de login, intente en 15 minutos' },
-  standardHeaders: true,
-  legacyHeaders: false,
-});
+const allowedOrigins = [
+  ...(process.env.ALLOWED_ORIGINS
+    ? process.env.ALLOWED_ORIGINS.split(',').map((o) => o.trim()).filter(Boolean)
+    : ['http://localhost:4200', 'http://localhost:3000', 'https://test.escolaresonline.com', 'https://escolaresonline.com']),
+  ...ORIGENES_APPS_MOVILES,
+];
 
 const corsOptions = {
   origin: (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
-    callback(null, true);
+    if (!origin || allowedOrigins.includes(origin)) {
+      callback(null, true);
+      return;
+    }
+    callback(null, false);
   },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'x-dolarvzla-key', 'Origin', 'Accept', 'X-Requested-With'],
+  // x-tienda-id: la app de supervisores dice con qué tienda opera (multitienda). Sin él aquí, el
+  // WebView bloquea esas peticiones y la app las ve como "Sin conexión".
+  allowedHeaders: ['Content-Type', 'Authorization', 'x-dolarvzla-key', 'x-dispositivo-id', 'x-tienda-id', 'Origin', 'Accept', 'X-Requested-With'],
   exposedHeaders: ['Authorization', 'Content-Type'],
 };
 
 app.use(cors(corsOptions));
 app.use((req, res, next) => {
   if (req.method === 'OPTIONS') {
-    res.header('Access-Control-Allow-Origin', req.headers.origin || '*');
+    const origin = req.headers.origin;
+    if (origin && allowedOrigins.includes(origin)) {
+      res.header('Access-Control-Allow-Origin', origin);
+      res.header('Access-Control-Allow-Credentials', 'true');
+    }
     res.header('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,PATCH,OPTIONS');
-    res.header('Access-Control-Allow-Headers', 'Content-Type,Authorization,x-dolarvzla-key,Origin,Accept,X-Requested-With');
-    res.header('Access-Control-Allow-Credentials', 'true');
+    res.header('Access-Control-Allow-Headers', 'Content-Type,Authorization,x-dolarvzla-key,x-dispositivo-id,x-tienda-id,Origin,Accept,X-Requested-With');
+    res.header('Vary', 'Origin');
     return res.status(204).end();
   }
   next();
@@ -284,6 +335,7 @@ const USDT_API_URL = 'https://api.dolarvzla.com/public/usdt/exchange-rate';
 const BCV_CURRENT_URL = 'https://rates.dolarvzla.com/bcv/current.json';
 
 const qrUploadTokens = new Map<string, { proveedorId: string; facturaIndex: number; timestamp: number }>();
+const uploadTokens = new Map<string, { proveedorId: string; facturaIndex: number; expiresAt: Date }>();
 
 const FETCH_TIMEOUT_MS = 8000;
 
@@ -392,31 +444,6 @@ app.get('/api/tasas', async (req: Request, res: ExpressResponse) => {
   } catch (error) {
     console.error('Error fetching tasas:', error);
     res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-app.get('/api/conversion/triple-anterior', async (req: Request, res: ExpressResponse) => {
-  try {
-    const settings = await database.getCollection('settings').findOne({ key: 'conversionTripleAnterior' });
-    res.json(settings?.value || { cents: [0, 0, 0], fechas: ['', '', ''] });
-  } catch (error) {
-    console.error('Error getting triple anterior:', error);
-    res.status(500).json({ error: 'Error al obtener valores guardados' });
-  }
-});
-
-app.post('/api/conversion/triple-anterior', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { cents, fechas } = req.body;
-    await database.getCollection('settings').updateOne(
-      { key: 'conversionTripleAnterior' },
-      { $set: { key: 'conversionTripleAnterior', value: { cents, fechas }, updatedAt: new Date() } },
-      { upsert: true }
-    );
-    res.json({ success: true });
-  } catch (error) {
-    console.error('Error saving triple anterior:', error);
-    res.status(500).json({ error: 'Error al guardar valores' });
   }
 });
 
@@ -793,135 +820,6 @@ app.delete('/api/registros', async (req: Request, res: ExpressResponse) => {
   } catch (error) {
     console.error('Error eliminando registros:', error);
     res.status(500).json({ error: 'Error al eliminar registros' });
-  }
-});
-
-app.post('/api/costos', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { nombre, numero, tipo, data } = req.body;
-
-    const grupo = {
-      nombre,
-      numero,
-      tipo,
-      fecha: new Date(),
-      data: data || [],
-    };
-
-    const collection = database.getCollection('costos');
-    const result = await collection.insertOne(grupo);
-
-    res.json({ success: true, id: result.insertedId });
-  } catch (error) {
-    console.error('Error guardando grupo:', error);
-    res.status(500).json({ error: 'Error al guardar grupo' });
-  }
-});
-
-app.get('/api/costos', async (req: Request, res: ExpressResponse) => {
-  try {
-    const collection = database.getCollection('costos');
-    const grupos = await collection.find().sort({ fecha: -1 }).allowDiskUse(true).toArray();
-    res.json(grupos);
-  } catch (error) {
-    console.error('Error obteniendo grupos:', error);
-    res.status(500).json({ error: 'Error al obtener grupos' });
-  }
-});
-
-app.post('/api/costos/:id/costo', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { ObjectId } = await import('mongodb');
-    const collection = database.getCollection('costos');
-    const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
-
-    const costoData = req.body;
-    costoData.fecha = new Date();
-
-    await collection.updateOne({ _id: new ObjectId(id) }, { $push: { data: costoData } });
-
-    res.json({ success: true });
-  } catch (error) {
-    console.error('Error agregando costo al grupo:', error);
-    res.status(500).json({ error: 'Error al agregar costo al grupo' });
-  }
-});
-
-app.put('/api/costos/:id/costo', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { ObjectId } = await import('mongodb');
-    const collection = database.getCollection('costos');
-    const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
-
-    await collection.updateOne({ _id: new ObjectId(id) }, { $set: req.body });
-
-    res.json({ success: true });
-  } catch (error) {
-    console.error('Error actualizando costo:', error);
-    res.status(500).json({ error: 'Error al actualizar costo' });
-  }
-});
-
-app.put('/api/costos/:id/costo/:index', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { ObjectId } = await import('mongodb');
-    const collection = database.getCollection('costos');
-    const idParam = req.params.id;
-    const id = Array.isArray(idParam) ? idParam[0] : idParam;
-    const indexParam = req.params.index;
-    const index = Array.isArray(indexParam) ? parseInt(indexParam[0]) : parseInt(indexParam);
-
-    const grupo = await collection.findOne({ _id: new ObjectId(id) });
-    if (!grupo || !grupo.data || index < 0 || index >= grupo.data.length) {
-      res.status(404).json({ error: 'Costo no encontrado' });
-      return;
-    }
-
-    grupo.data[index] = { ...grupo.data[index], ...req.body };
-    await collection.updateOne({ _id: new ObjectId(id) }, { $set: { data: grupo.data } });
-
-    res.json({ success: true });
-  } catch (error) {
-    console.error('Error actualizando costo:', error);
-    res.status(500).json({ error: 'Error al actualizar costo' });
-  }
-});
-
-app.delete('/api/costos/:id/costo/:index', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { ObjectId } = await import('mongodb');
-    const collection = database.getCollection('costos');
-    const idParam = req.params.id;
-    const id = Array.isArray(idParam) ? idParam[0] : idParam;
-    const indexParam = req.params.index;
-    const index = Array.isArray(indexParam) ? parseInt(indexParam[0]) : parseInt(indexParam);
-
-    const grupo = await collection.findOne({ _id: new ObjectId(id) });
-    if (!grupo || !grupo.data || index < 0 || index >= grupo.data.length) {
-      res.status(404).json({ error: 'Costo no encontrado' });
-      return;
-    }
-
-    grupo.data.splice(index, 1);
-    await collection.updateOne({ _id: new ObjectId(id) }, { $set: { data: grupo.data } });
-
-    res.json({ success: true });
-  } catch (error) {
-    console.error('Error eliminando costo:', error);
-    res.status(500).json({ error: 'Error al eliminar costo' });
-  }
-});
-
-app.delete('/api/costos/:id', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { ObjectId } = await import('mongodb');
-    const collection = database.getCollection('costos');
-    const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
-    await collection.deleteOne({ _id: new ObjectId(id) });
-    res.json({ success: true });
-  } catch (error) {
-    console.error('Error eliminando grupo:', error);
-    res.status(500).json({ error: 'Error al eliminar grupo' });
   }
 });
 
@@ -1957,9 +1855,31 @@ app.put('/api/proveedores/:id/factura/:index/comentario', async (req: Request, r
 app.use(invalidateCache);
 app.use(withCache(300));
 
+// uploads/creditos guarda documentos de identidad (cédula, selfie, comprobantes): a
+// diferencia del resto de uploads/, nunca se sirve público. Solo se lee mediante
+// /api/creditos/.../documentos/..., que exige ser el propio usuario o un admin con
+// permiso de créditos. Este bloqueo va antes de express.static para que ninguna de
+// las dos rutas ('/uploads' y '/api/uploads') pueda servirlo por su nombre de archivo.
+// Igual con uploads/whatsapp (adjuntos de los chats): solo por /api/whatsapp/media/:id.
+app.use(['/uploads/creditos', '/api/uploads/creditos', '/uploads/whatsapp', '/api/uploads/whatsapp'], (_req: Request, res: ExpressResponse) => {
+  res.status(404).json({ error: 'No encontrado' });
+});
+
 // Servir archivos estáticos desde el directorio uploads
-app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
-app.use('/api/uploads', express.static(path.join(__dirname, 'uploads')));
+const uploadsStaticDir = process.env.UPLOADS_PATH ? path.resolve(process.env.UPLOADS_PATH) : path.resolve(process.cwd(), 'uploads');
+const uploadsStaticOpts = {
+  maxAge: '7d',
+  setHeaders: (res: ExpressResponse, filePath: string) => {
+    const base = path.basename(filePath);
+    if (/-[a-f0-9]{8,32}(-thumb|-medium)?\.(webp|jpg|jpeg|png|avif)$/i.test(base) || /-\d{10,}-\d+\.(webp|jpg|jpeg|png|avif)$/i.test(base)) {
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    } else {
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+    }
+  }
+};
+app.use('/uploads', express.static(uploadsStaticDir, uploadsStaticOpts));
+app.use('/api/uploads', express.static(uploadsStaticDir, uploadsStaticOpts));
 
 app.use('/api/marcas', marcasRoutes);
 app.use('/api/lineas', lineasRoutes);
@@ -1970,7 +1890,6 @@ app.use('/api/home', homeRoutes);
 app.use('/api/orders', ordersRoutes);
 app.use('/api/roles', rolesRoutes);
 app.use('/api/chat', chatRoutes);
-app.use('/api/cierre-caja', cierreCajaRoutes);
 app.use('/api/categorias', categoriasRoutes);
 app.use('/api/ratings', ratingsRoutes);
 app.use('/api/producto-categorias', productCategoriasRoutes);
@@ -1981,12 +1900,24 @@ app.use('/api/recordatorios', recordatoriosRoutes);
 app.use('/api/noticias', noticiasRoutes);
 app.use('/api/tasas-guardadas', tasasGuardadasRoutes);
 app.use('/api/cotizaciones', cotizacionesRoutes);
-app.use('/api/notas-entrega', notasEntregaRoutes);
 app.use('/api/compras', comprasHistorialRoutes);
 app.use('/api/acuerdos-comerciales', comprasHistorialRoutes);
 app.use('/api/estadisticas', estadisticasRoutes);
 app.use('/api/order-messages', orderMessagesRoutes);
 app.use('/api/supervisores', supervisoresRoutes);
+app.use('/api/inv-productos', invProductosRoutes);
+app.use('/api/inv-grupos1', invGrupos1Routes);
+// Escolares Online (app Android): cuentas de crédito propias, no la tienda web
+app.use('/api/creditos/admin', creditosAdminRoutes);
+app.use('/api/creditos', creditosRoutes);
+app.use('/api/whatsapp', whatsappRoutes);
+app.use('/api/autorizaciones', autorizacionesRoutes);
+app.use('/api/catalogo-web', catalogoWebRoutes);
+app.use('/api/pago-qr', pagoQrRoutes);
+// Gestión Multienda (app de escritorio): tiendas, claves y celulares vinculados. Solo root.
+app.use('/api/multitienda', multitiendaRoutes);
+// Aegis (versión comercial de sellhub): licencias revocables y reportes de errores.
+app.use('/api/aegis', aegisRoutes);
 
 // Ruta /api/users para compatibilidad con frontend (redirige a /api/auth/users)
 app.get('/api/users', authenticateToken, async (req: Request, res: ExpressResponse) => {
@@ -2123,655 +2054,6 @@ app.delete('/api/productos-categorias/:id', authenticateToken, async (req: Reque
     res.status(500).json({ error: 'Error al eliminar categoría' });
   }
 });
-
-// Gastos - Gestión de Gastos
-app.get('/api/gastos', async (req: Request, res: ExpressResponse) => {
-  try {
-    const collection = (database as any).getCollection('gastos');
-    const gastos = await collection.find({}).sort({ fecha: -1 }).allowDiskUse(true).toArray();
-    res.json(gastos);
-  } catch (error) {
-    console.error('Error obteniendo gastos:', error);
-    res.status(500).json({ error: 'Error al obtener gastos' });
-  }
-});
-
-app.post('/api/gastos', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { descripcion, monto, categoria, fecha, notas } = req.body;
-    if (!descripcion || !categoria || !monto) {
-      res.status(400).json({ error: 'Descripción, categoría y monto son requeridos' });
-      return;
-    }
-    const gasto = {
-      descripcion,
-      monto,
-      categoria,
-      fecha: fecha ? new Date(fecha) : new Date(),
-      notas: notas || '',
-    };
-    const collection = (database as any).getCollection('gastos');
-    const result = await collection.insertOne(gasto);
-    res.json({ ...gasto, _id: result.insertedId });
-  } catch (error) {
-    console.error('Error creando gasto:', error);
-    res.status(500).json({ error: 'Error al crear gasto' });
-  }
-});
-
-app.put('/api/gastos/:id', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { ObjectId } = await import('mongodb');
-    const idParam = req.params.id;
-    const id = Array.isArray(idParam) ? idParam[0] : idParam;
-    const { descripcion, monto, categoria, fecha, notas } = req.body;
-    const updateData: any = { descripcion, monto, categoria, notas };
-    if (fecha) updateData.fecha = new Date(fecha);
-    const collection = (database as any).getCollection('gastos');
-    await collection.updateOne({ _id: new ObjectId(id) }, { $set: updateData });
-    res.json({ success: true });
-  } catch (error) {
-    console.error('Error actualizando gasto:', error);
-    res.status(500).json({ error: 'Error al actualizar gasto' });
-  }
-});
-
-app.delete('/api/gastos/:id', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { ObjectId } = await import('mongodb');
-    const idParam = req.params.id;
-    const id = Array.isArray(idParam) ? idParam[0] : idParam;
-    const collection = (database as any).getCollection('gastos');
-    await collection.deleteOne({ _id: new ObjectId(id) });
-    res.json({ success: true });
-  } catch (error) {
-    console.error('Error eliminando gasto:', error);
-    res.status(500).json({ error: 'Error al eliminar gasto' });
-  }
-});
-
-app.get('/api/gastos-operativos/proximos-vencer', async (req: Request, res: ExpressResponse) => {
-  try {
-    const dias = parseInt(req.query.dias as string) || 7;
-    const ahora = new Date();
-    const limite = new Date();
-    limite.setDate(ahora.getDate() + dias);
-    limite.setHours(23, 59, 59, 999);
-
-    const collection = (database as any).getCollection('gastos-operativos');
-    const gastos = await collection.find({
-      pagado: false,
-      fechaProximoPago: { $lte: limite, $gte: ahora },
-    }).sort({ fechaProximoPago: 1 }).allowDiskUse(true).toArray();
-
-    res.json(gastos);
-  } catch (error) {
-    console.error('Error obteniendo gastos próximos a vencer:', error);
-    res.status(500).json({ error: 'Error al obtener gastos próximos a vencer' });
-  }
-});
-
-app.get('/api/gastos-operativos', async (req: Request, res: ExpressResponse) => {
-  try {
-    const collection = (database as any).getCollection('gastos-operativos');
-    const gastos = await collection.find({}).sort({ fechaInicio: -1 }).allowDiskUse(true).toArray();
-    res.json(gastos);
-  } catch (error) {
-    console.error('Error obteniendo gastos operativos:', error);
-    res.status(500).json({ error: 'Error al obtener gastos operativos' });
-  }
-});
-
-app.post('/api/gastos-operativos', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { nombre, descripcion, monto, frecuencia, fechaInicio, fechaProximoPago, categoria } = req.body;
-    if (!nombre || !monto || !frecuencia || !fechaInicio) {
-      res.status(400).json({ error: 'Nombre, monto, frecuencia y fecha de inicio son requeridos' });
-      return;
-    }
-    const gasto: any = {
-      nombre,
-      descripcion: descripcion || '',
-      monto: parseFloat(monto),
-      frecuencia,
-      fechaInicio: new Date(fechaInicio),
-      fechaProximoPago: fechaProximoPago ? new Date(fechaProximoPago) : new Date(fechaInicio),
-      categoria: categoria || '',
-      pagado: false,
-      createdAt: new Date(),
-    };
-    const collection = (database as any).getCollection('gastos-operativos');
-    const result = await collection.insertOne(gasto);
-    res.json({ ...gasto, _id: result.insertedId });
-  } catch (error) {
-    console.error('Error creando gasto operativo:', error);
-    res.status(500).json({ error: 'Error al crear gasto operativo' });
-  }
-});
-
-app.put('/api/gastos-operativos/:id/pagar', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { ObjectId } = await import('mongodb');
-    const idParam = req.params.id;
-    const id = Array.isArray(idParam) ? idParam[0] : idParam;
-    const collection = (database as any).getCollection('gastos-operativos');
-    const gasto = await collection.findOne({ _id: new ObjectId(id) });
-    if (!gasto) {
-      res.status(404).json({ error: 'Gasto no encontrado' });
-      return;
-    }
-    const frecuencia = gasto.frecuencia;
-    const fechaProximo = gasto.fechaProximoPago ? new Date(gasto.fechaProximoPago) : new Date(gasto.fechaInicio);
-    const nuevaFecha = new Date(fechaProximo);
-    if (frecuencia === 'semanal') {
-      nuevaFecha.setDate(nuevaFecha.getDate() + 7);
-    } else if (frecuencia === 'quincenal') {
-      nuevaFecha.setDate(nuevaFecha.getDate() + 15);
-    } else if (frecuencia === 'mensual') {
-      nuevaFecha.setMonth(nuevaFecha.getMonth() + 1);
-    }
-    const nuevaFechaStr = nuevaFecha.toISOString().split('T')[0];
-    await collection.updateOne(
-      { _id: new ObjectId(id) },
-      { $set: { pagado: true, fechaProximoPago: new Date(nuevaFechaStr) } }
-    );
-    res.json({ success: true, fechaProximoPago: nuevaFechaStr });
-  } catch (error) {
-    console.error('Error pagando gasto operativo:', error);
-    res.status(500).json({ error: 'Error al pagar gasto operativo' });
-  }
-});
-
-app.put('/api/gastos-operativos/:id', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { ObjectId } = await import('mongodb');
-    const idParam = req.params.id;
-    const id = Array.isArray(idParam) ? idParam[0] : idParam;
-    const { nombre, descripcion, monto, frecuencia, fechaInicio, fechaProximoPago, categoria } = req.body;
-    const updateData: any = {
-      nombre,
-      descripcion: descripcion || '',
-      monto: parseFloat(monto),
-      frecuencia,
-      categoria: categoria || '',
-    };
-    if (fechaInicio) updateData.fechaInicio = new Date(fechaInicio);
-    if (fechaProximoPago) updateData.fechaProximoPago = new Date(fechaProximoPago);
-    const collection = (database as any).getCollection('gastos-operativos');
-    await collection.updateOne({ _id: new ObjectId(id) }, { $set: updateData });
-    res.json({ success: true });
-  } catch (error) {
-    console.error('Error actualizando gasto operativo:', error);
-    res.status(500).json({ error: 'Error al actualizar gasto operativo' });
-  }
-});
-
-app.delete('/api/gastos-operativos/:id', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { ObjectId } = await import('mongodb');
-    const idParam = req.params.id;
-    const id = Array.isArray(idParam) ? idParam[0] : idParam;
-    const collection = (database as any).getCollection('gastos-operativos');
-    await collection.deleteOne({ _id: new ObjectId(id) });
-    res.json({ success: true });
-  } catch (error) {
-    console.error('Error eliminando gasto operativo:', error);
-    res.status(500).json({ error: 'Error al eliminar gasto operativo' });
-  }
-});
-
-// Nómina - Empleados
-app.get('/api/nomina/empleados', async (req: Request, res: ExpressResponse) => {
-  try {
-    const collection = (database as any).getCollection('nomina-empleados');
-    const empleados = await collection.find({}).sort({ nombre: 1 }).toArray();
-    res.json(empleados);
-  } catch (error) {
-    console.error('Error obteniendo empleados:', error);
-    res.status(500).json({ error: 'Error al obtener empleados' });
-  }
-});
-
-app.post('/api/nomina/empleados', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { nombre, cedula, cargo, salario, fechaIngreso, notas } = req.body;
-    if (!nombre || !cedula) {
-      res.status(400).json({ error: 'Nombre y cédula son requeridos' });
-      return;
-    }
-    const empleado = {
-      nombre,
-      cedula,
-      cargo: cargo || '',
-      salario: salario || 0,
-      fechaIngreso: fechaIngreso ? new Date(fechaIngreso) : new Date(),
-      notas: notas || '',
-    };
-    const collection = (database as any).getCollection('nomina-empleados');
-    const result = await collection.insertOne(empleado);
-    res.json({ ...empleado, _id: result.insertedId });
-  } catch (error) {
-    console.error('Error creando empleado:', error);
-    res.status(500).json({ error: 'Error al crear empleado' });
-  }
-});
-
-app.put('/api/nomina/empleados/:id', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { ObjectId } = await import('mongodb');
-    const idParam = req.params.id;
-    const id = Array.isArray(idParam) ? idParam[0] : idParam;
-    const { nombre, cedula, cargo, salario, fechaIngreso, notas } = req.body;
-    const updateData: any = { nombre, cedula, cargo, salario, notas };
-    if (fechaIngreso) updateData.fechaIngreso = new Date(fechaIngreso);
-    const collection = (database as any).getCollection('nomina-empleados');
-    await collection.updateOne({ _id: new ObjectId(id) }, { $set: updateData });
-    res.json({ success: true });
-  } catch (error) {
-    console.error('Error actualizando empleado:', error);
-    res.status(500).json({ error: 'Error al actualizar empleado' });
-  }
-});
-
-app.delete('/api/nomina/empleados/:id', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { ObjectId } = await import('mongodb');
-    const idParam = req.params.id;
-    const id = Array.isArray(idParam) ? idParam[0] : idParam;
-    const collection = (database as any).getCollection('nomina-empleados');
-    await collection.deleteOne({ _id: new ObjectId(id) });
-    res.json({ success: true });
-  } catch (error) {
-    console.error('Error eliminando empleado:', error);
-    res.status(500).json({ error: 'Error al eliminar empleado' });
-  }
-});
-
-// Nómina - Pagos
-app.get('/api/nomina/pagos', async (req: Request, res: ExpressResponse) => {
-  try {
-    const collection = (database as any).getCollection('nomina-pagos');
-    const pagos = await collection.find({}).sort({ fecha: -1 }).allowDiskUse(true).toArray();
-    res.json(pagos);
-  } catch (error) {
-    console.error('Error obteniendo pagos:', error);
-    res.status(500).json({ error: 'Error al obtener pagos' });
-  }
-});
-
-app.post('/api/nomina/pagos', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { empleadoId, empleadoNombre, monto, fecha, tipo, notas } = req.body;
-    if (!empleadoId || !monto) {
-      res.status(400).json({ error: 'Empleado y monto son requeridos' });
-      return;
-    }
-    const pago = {
-      empleadoId,
-      empleadoNombre: empleadoNombre || '',
-      monto,
-      fecha: fecha ? new Date(fecha) : new Date(),
-      tipo: tipo || 'quincena',
-      notas: notas || '',
-    };
-    const collection = (database as any).getCollection('nomina-pagos');
-    const result = await collection.insertOne(pago);
-    res.json({ ...pago, _id: result.insertedId });
-  } catch (error) {
-    console.error('Error creando pago:', error);
-    res.status(500).json({ error: 'Error al crear pago' });
-  }
-});
-
-app.put('/api/nomina/pagos/:id', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { ObjectId } = await import('mongodb');
-    const idParam = req.params.id;
-    const id = Array.isArray(idParam) ? idParam[0] : idParam;
-    const { empleadoId, empleadoNombre, monto, fecha, tipo, notas } = req.body;
-    const updateData: any = { empleadoId, empleadoNombre, monto, tipo, notas };
-    if (fecha) updateData.fecha = new Date(fecha);
-    const collection = (database as any).getCollection('nomina-pagos');
-    await collection.updateOne({ _id: new ObjectId(id) }, { $set: updateData });
-    res.json({ success: true });
-  } catch (error) {
-    console.error('Error actualizando pago:', error);
-    res.status(500).json({ error: 'Error al actualizar pago' });
-  }
-});
-
-app.delete('/api/nomina/pagos/:id', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { ObjectId } = await import('mongodb');
-    const idParam = req.params.id;
-    const id = Array.isArray(idParam) ? idParam[0] : idParam;
-    const collection = (database as any).getCollection('nomina-pagos');
-await collection.deleteOne({ _id: new ObjectId(id) });
-     res.json({ success: true });
-  } catch (error) {
-    console.error('Error eliminando pago:', error);
-    res.status(500).json({ error: 'Error al eliminar pago' });
-  }
-});
-
-// Control de Asistencias
-app.get('/api/asistencias', authenticateToken, async (req: Request, res: ExpressResponse) => {
-  try {
-    const { ObjectId } = await import('mongodb');
-    const collection = (database as any).getCollection('asistencias');
-    const asistencias = await collection.find({}).sort({ fecha: -1 }).allowDiskUse(true).toArray();
-    const asistenciasFormatted = asistencias.map((a: any) => ({
-      ...a,
-      _id: a._id?.toString(),
-      empleadoId: a.empleadoId?.toString(),
-    }));
-    res.json(asistenciasFormatted);
-  } catch (error) {
-    console.error('Error obteniendo asistencias:', error);
-    res.status(500).json({ error: 'Error al obtener asistencias' });
-  }
-});
-
-app.post('/api/asistencias', authenticateToken, async (req: Request, res: ExpressResponse) => {
-  try {
-    const { empleadoId, empleadoNombre, fecha, tipo, hora, justificacion } = req.body;
-    if (!empleadoId) {
-      res.status(400).json({ error: 'Empleado es requerido' });
-      return;
-    }
-    const { ObjectId } = await import('mongodb');
-    const asistencia = {
-      empleadoId,
-      empleadoNombre: empleadoNombre || '',
-      fecha: fecha ? new Date(fecha) : new Date(),
-      tipo: tipo || 'entrada',
-      hora: hora || '',
-      justificacion: justificacion || '',
-    };
-    const collection = (database as any).getCollection('asistencias');
-    const result = await collection.insertOne(asistencia);
-    res.json({ ...asistencia, _id: result.insertedId.toString() });
-  } catch (error) {
-    console.error('Error creando asistencia:', error);
-    res.status(500).json({ error: 'Error al crear asistencia' });
-  }
-});
-
-app.put('/api/asistencias/:id', authenticateToken, async (req: Request, res: ExpressResponse) => {
-  try {
-    const { ObjectId } = await import('mongodb');
-    const idParam = req.params.id;
-    const id = Array.isArray(idParam) ? idParam[0] : idParam;
-    const { empleadoId, empleadoNombre, fecha, tipo, hora, justificacion } = req.body;
-    const updateData: any = { empleadoNombre, tipo, hora, justificacion };
-    if (empleadoId) updateData.empleadoId = new ObjectId(empleadoId);
-    if (fecha) updateData.fecha = new Date(fecha);
-    const collection = (database as any).getCollection('asistencias');
-    await collection.updateOne({ _id: new ObjectId(id) }, { $set: updateData });
-    res.json({ success: true });
-  } catch (error) {
-    console.error('Error actualizando asistencia:', error);
-    res.status(500).json({ error: 'Error al actualizar asistencia' });
-  }
-});
-
-app.delete('/api/asistencias/:id', authenticateToken, async (req: Request, res: ExpressResponse) => {
-  try {
-    const { ObjectId } = await import('mongodb');
-    const idParam = req.params.id;
-    const id = Array.isArray(idParam) ? idParam[0] : idParam;
-    const collection = (database as any).getCollection('asistencias');
-    await collection.deleteOne({ _id: new ObjectId(id) });
-    res.json({ success: true });
-  } catch (error) {
-    console.error('Error eliminando asistencia:', error);
-    res.status(500).json({ error: 'Error al eliminar asistencia' });
-  }
-});
-
-// Galería - Documentos Temporales y Legales
-app.get('/api/galeria/:tipo', async (req: Request, res: ExpressResponse) => {
-  try {
-    const tipoParam = req.params.tipo;
-    const tipo = Array.isArray(tipoParam) ? tipoParam[0] : tipoParam;
-    const collectionName = tipo === 'temporales' ? 'documentos-temporales' : 'documentos-legales';
-    const collection = (database as any).getCollection(collectionName);
-    const docs = await collection.find({}).sort({ fechaSubida: -1 }).allowDiskUse(true).toArray();
-    res.json(docs);
-  } catch (error) {
-    console.error('Error obteniendo documentos galería:', error);
-    res.status(500).json({ error: 'Error al obtener documentos' });
-  }
-});
-
-app.post('/api/galeria/:tipo', async (req: Request, res: ExpressResponse) => {
-  try {
-    const tipoParam = req.params.tipo;
-    const tipo = Array.isArray(tipoParam) ? tipoParam[0] : tipoParam;
-    const collectionName = tipo === 'temporales' ? 'documentos-temporales' : 'documentos-legales';
-    const { nombre, descripcion, imagenes } = req.body;
-    if (!nombre) {
-      res.status(400).json({ error: 'El nombre es requerido' });
-      return;
-    }
-    const collection = (database as any).getCollection(collectionName);
-    const doc: any = {
-      nombre,
-      descripcion: descripcion || '',
-      imagenes: imagenes || [],
-      fechaSubida: new Date(),
-    };
-    const result = await collection.insertOne(doc);
-    res.json({ ...doc, _id: result.insertedId });
-  } catch (error) {
-    console.error('Error creando documento galería:', error);
-    res.status(500).json({ error: 'Error al crear documento' });
-  }
-});
-
-app.put('/api/galeria/:tipo/:id', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { ObjectId } = await import('mongodb');
-    const tipoParam = req.params.tipo;
-    const tipo = Array.isArray(tipoParam) ? tipoParam[0] : tipoParam;
-    const idParam = req.params.id;
-    const id = Array.isArray(idParam) ? idParam[0] : idParam;
-    const collectionName = tipo === 'temporales' ? 'documentos-temporales' : 'documentos-legales';
-    const { nombre, descripcion, imagenes } = req.body;
-    const collection = (database as any).getCollection(collectionName);
-    const updateData: any = { nombre, descripcion };
-    if (imagenes !== undefined) updateData.imagenes = imagenes;
-    await collection.updateOne({ _id: new ObjectId(id) }, { $set: updateData });
-    res.json({ success: true });
-  } catch (error) {
-    console.error('Error actualizando documento galería:', error);
-    res.status(500).json({ error: 'Error al actualizar documento' });
-  }
-});
-
-app.delete('/api/galeria/:tipo/:id', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { ObjectId } = await import('mongodb');
-    const tipoParam = req.params.tipo;
-    const tipo = Array.isArray(tipoParam) ? tipoParam[0] : tipoParam;
-    const idParam = req.params.id;
-    const id = Array.isArray(idParam) ? idParam[0] : idParam;
-    const collectionName = tipo === 'temporales' ? 'documentos-temporales' : 'documentos-legales';
-    const collection = (database as any).getCollection(collectionName);
-    await collection.deleteOne({ _id: new ObjectId(id) });
-    res.json({ success: true });
-  } catch (error) {
-    console.error('Error eliminando documento galería:', error);
-    res.status(500).json({ error: 'Error al eliminar documento' });
-  }
-});
-
-const galeriaTokens = new Map<string, { tipo: string; docId: string; expiresAt: Date }>();
-
-app.post('/api/galeria/:tipo/generate-qr', async (req: Request, res: ExpressResponse) => {
-  try {
-    const tipoParam = req.params.tipo;
-    const tipo = Array.isArray(tipoParam) ? tipoParam[0] : tipoParam;
-    const { docId } = req.body;
-    const token = randomBytes(32).toString('hex');
-    const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
-
-    galeriaTokens.set(token, { tipo, docId, expiresAt });
-
-    const host = req.get('host');
-    const isLocalhost = host?.includes('localhost') || host?.includes('127.0.0.1');
-    const baseUrl = process.env.BASE_URL || (isLocalhost ? `http://${host}` : `https://${host}`);
-    const uploadUrl = `${baseUrl}/upload-galeria/${token}`;
-
-    const qrApiUrl = `https://api.qrserver.com/v1/create-qr-code/?size=250x250&margin=1&data=${encodeURIComponent(uploadUrl)}`;
-
-    try {
-      const response = await fetch(qrApiUrl);
-      const buffer = await response.arrayBuffer();
-      const base64 = Buffer.from(buffer).toString('base64');
-      const dataUrl = `data:image/png;base64,${base64}`;
-      res.json({ qrCode: dataUrl, uploadUrl, expiresAt: expiresAt.toISOString() });
-    } catch (fetchError) {
-      console.error('Error fetching QR galería:', fetchError);
-      res.json({ qrCode: qrApiUrl, uploadUrl, expiresAt: expiresAt.toISOString() });
-    }
-  } catch (error) {
-    console.error('Error generating QR galería:', error);
-    res.status(500).json({ error: 'Error al generar código QR' });
-  }
-});
-
-app.post('/api/galeria/:tipo/:docId/upload', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { ObjectId } = await import('mongodb');
-    const tipoParam = req.params.tipo;
-    const tipo = Array.isArray(tipoParam) ? tipoParam[0] : tipoParam;
-    const docIdParam = req.params.docId;
-    const docId = Array.isArray(docIdParam) ? docIdParam[0] : docIdParam;
-    const { imagen, token } = req.body;
-    const collectionName = tipo === 'temporales' ? 'documentos-temporales' : 'documentos-legales';
-    const collection = (database as any).getCollection(collectionName);
-    await collection.updateOne(
-      { _id: new ObjectId(docId) },
-      { $push: { imagenes: imagen } }
-    );
-    if (token) galeriaTokens.delete(token);
-    res.json({ success: true });
-  } catch (error) {
-    console.error('Error subiendo imagen galería:', error);
-    res.status(500).json({ error: 'Error al subir imagen' });
-  }
-});
-
-app.get('/api/galeria/:tipo/imagenes/:docId', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { ObjectId } = await import('mongodb');
-    const tipoParam = req.params.tipo;
-    const tipo = Array.isArray(tipoParam) ? tipoParam[0] : tipoParam;
-    const docIdParam = req.params.docId;
-    const docId = Array.isArray(docIdParam) ? docIdParam[0] : docIdParam;
-    const collectionName = tipo === 'temporales' ? 'documentos-temporales' : 'documentos-legales';
-    const collection = (database as any).getCollection(collectionName);
-    const doc = await collection.findOne({ _id: new ObjectId(docId) });
-    if (!doc) {
-      res.status(404).json({ error: 'Documento no encontrado' });
-      return;
-    }
-    res.json({ imagenes: doc.imagenes || [] });
-  } catch (error) {
-    console.error('Error obteniendo imágenes galería:', error);
-    res.status(500).json({ error: 'Error al obtener imágenes' });
-  }
-});
-
-app.delete('/api/galeria/:tipo/imagenes/:docId/:imagenIndex', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { ObjectId } = await import('mongodb');
-    const tipoParam = req.params.tipo;
-    const tipo = Array.isArray(tipoParam) ? tipoParam[0] : tipoParam;
-    const docIdParam = req.params.docId;
-    const docId = Array.isArray(docIdParam) ? docIdParam[0] : docIdParam;
-    const imagenIndexParam = req.params.imagenIndex;
-    const imagenIndex = Array.isArray(imagenIndexParam) ? parseInt(imagenIndexParam[0]) : parseInt(imagenIndexParam);
-    const collectionName = tipo === 'temporales' ? 'documentos-temporales' : 'documentos-legales';
-    const collection = (database as any).getCollection(collectionName);
-    const doc = await collection.findOne({ _id: new ObjectId(docId) });
-    if (!doc) {
-      res.status(404).json({ error: 'Documento no encontrado' });
-      return;
-    }
-    const imagenes = doc.imagenes || [];
-    if (imagenIndex >= 0 && imagenIndex < imagenes.length) {
-      imagenes.splice(imagenIndex, 1);
-      await collection.updateOne({ _id: new ObjectId(docId) }, { $set: { imagenes } });
-    }
-    res.json({ success: true });
-  } catch (error) {
-    console.error('Error eliminando imagen galería:', error);
-    res.status(500).json({ error: 'Error al eliminar imagen' });
-  }
-});
-
-app.get('/upload-galeria/:token', async (req: Request, res: ExpressResponse) => {
-  const tokenParam = req.params.token;
-  const token = Array.isArray(tokenParam) ? tokenParam[0] : tokenParam;
-  const uploadData = galeriaTokens.get(token);
-
-  if (!uploadData || new Date() > uploadData.expiresAt) {
-    galeriaTokens.delete(token);
-    res.send(`<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><title>Enlace expirado</title><style>body{font-family:Arial;padding:20px;text-align:center}.error{color:red}</style></head><body><h1 class="error">Enlace expirado o inválido</h1><p>Genera un nuevo código QR desde la aplicación.</p></body></html>`);
-    return;
-  }
-
-  res.send(`<!DOCTYPE html>
-<html><head><meta name="viewport" content="width=device-width, initial-scale=1"><title>Subir Imagen</title>
-<style>
-*{box-sizing:border-box}
-body{font-family:Arial,sans-serif;padding:20px;max-width:500px;margin:0 auto}
-h1{text-align:center;color:#333;font-size:1.3rem}
-.upload-area{border:2px dashed #ccc;border-radius:10px;padding:30px;text-align:center;margin:20px 0;cursor:pointer}
-.upload-area:hover{border-color:#1976d2;background:#f8f9fa}
-input[type=file]{display:none}
-.btn-camera{background:#25D366;color:white;padding:15px 30px;border:none;border-radius:8px;font-size:16px;cursor:pointer;display:block;width:100%;margin:10px 0}
-.btn-camera:hover{background:#20BD5A}
-.btn-gallery{background:#1976d2;color:white;padding:15px 30px;border:none;border-radius:8px;font-size:16px;cursor:pointer;display:block;width:100%;margin:10px 0}
-.btn-gallery:hover{background:#1565c0}
-.preview{margin-top:20px;text-align:center}
-.preview img{max-width:100%;border-radius:8px}
-.btn-upload{background:#4CAF50;color:white;padding:15px 30px;border:none;border-radius:8px;font-size:16px;cursor:pointer;width:100%;margin-top:10px}
-.btn-upload:hover{background:#45a049}
-.btn-upload:disabled{background:#ccc;cursor:not-allowed}
-.success{text-align:center;padding:40px 20px}
-.success h2{color:#4CAF50}
-.progress{text-align:center;color:#666}
-</style></head>
-<body>
-<h1>Subir Imagen</h1>
-<div class="upload-area" onclick="document.getElementById('cameraInput').click()">
-<p>Toca para tomar foto</p>
-</div>
-<input type="file" id="cameraInput" accept="image/*" capture="environment">
-<div class="upload-area" onclick="document.getElementById('galleryInput').click()">
-<p>Toca para seleccionar de galería</p>
-</div>
-<input type="file" id="galleryInput" accept="image/*">
-<div id="previewArea" class="preview" style="display:none">
-<img id="previewImg" src="">
-<button id="uploadBtn" class="btn-upload" onclick="uploadImage()">📤 Subir Imagen</button>
-</div>
-<div id="progress" class="progress" style="display:none"><p>Subiendo...</p></div>
-<div id="success" class="success" style="display:none"><h2>✓ Imagen subida</h2><p>Puedes subir otra o cerrar esta página.</p></div>
-<script>
-let selectedFile=null;
-function handleFile(e){const file=e.target.files[0];if(!file)return;selectedFile=file;const reader=new FileReader();reader.onload=function(ev){document.getElementById('previewImg').src=ev.target.result;document.getElementById('previewArea').style.display='block';document.getElementById('success').style.display='none';};reader.readAsDataURL(file);}
-document.getElementById('cameraInput').addEventListener('change',handleFile);
-document.getElementById('galleryInput').addEventListener('change',handleFile);
-function resizeImage(base64,maxWidth){return new Promise(resolve=>{const img=new Image();img.onload=function(){const canvas=document.createElement('canvas');let w=img.width,h=img.height;if(w>maxWidth){h=Math.round(h*maxWidth/w);w=maxWidth;}canvas.width=w;canvas.height=h;const ctx=canvas.getContext('2d');ctx.drawImage(img,0,0,w,h);resolve(canvas.toDataURL('image/jpeg',0.8));};img.src=base64;});}
-async function uploadImage(){if(!selectedFile)return;document.getElementById('uploadBtn').disabled=true;document.getElementById('progress').style.display='block';const reader=new FileReader();reader.onload=async function(ev){const resized=await resizeImage(ev.target.result,1200);try{await fetch('/api/galeria/${uploadData.tipo}/${uploadData.docId}/upload',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({imagen:resized,token:'${token}'}),});document.getElementById('progress').style.display='none';document.getElementById('success').style.display='block';document.getElementById('previewArea').style.display='none';selectedFile=null;document.getElementById('uploadBtn').disabled=false;}catch(err){alert('Error al subir');document.getElementById('uploadBtn').disabled=false;document.getElementById('progress').style.display='none';}};reader.readAsDataURL(selectedFile);}
-</script></body></html>`);
-});
-
-const uploadTokens = new Map<string, { proveedorId: string; facturaIndex: number; expiresAt: Date }>();
 
 // ============ SISTEMA QR PARA FACTURAS (NUEVO) ============
 
@@ -4427,101 +3709,6 @@ app.delete('/api/manuales/:id', authenticateToken, async (req: Request, res: Exp
 
 // ============ API RETENCIONES ============
 
-const retencionesSettings = {
-  ultimoNumero: 0
-};
-
-app.get('/api/retenciones', async (req: Request, res: ExpressResponse) => {
-  try {
-    const collection = database.getCollection('retenciones');
-    const resultados = await collection.find().sort({ numero: -1 }).toArray();
-    res.json(resultados);
-  } catch (error) {
-    console.error('Error obteniendo retenciones:', error);
-    res.status(500).json({ error: 'Error al obtener retenciones' });
-  }
-});
-
-app.post('/api/retenciones', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { numero, proveedorRif, proveedorNombre, facturaNumero, facturaFecha, fechaPagada, numeroControl, totalCompras, baseImponible, montoBsf, exento, exentoBsf, porcentajeIva, iva, retenido } = req.body;
-    
-    const collection = database.getCollection('retenciones');
-    
-    const existente = await collection.findOne({ facturaNumero: facturaNumero, proveedorRif: proveedorRif });
-    if (existente) {
-      res.status(400).json({ error: 'Ya existe una retención para esta factura' });
-      return;
-    }
-    
-    const retencion = {
-      numero,
-      proveedorRif,
-      proveedorNombre,
-      facturaNumero,
-      facturaFecha: new Date(facturaFecha),
-      fechaPagada: fechaPagada ? new Date(fechaPagada) : new Date(),
-      numeroControl: numeroControl || '',
-      totalCompras,
-      baseImponible,
-      montoBsf: montoBsf || totalCompras,
-      exento,
-      exentoBsf: exentoBsf || 0,
-      porcentajeIva,
-      iva,
-      retenido,
-      creadoEn: new Date()
-    };
-    
-    const result = await collection.insertOne(retencion);
-    
-    if (parseInt(numero) > retencionesSettings.ultimoNumero) {
-      const secuencia = parseInt(numero.slice(-8));
-      retencionesSettings.ultimoNumero = secuencia;
-    }
-    
-    res.json({ success: true, _id: result.insertedId, retencion });
-  } catch (error) {
-    console.error('Error guardando retencion:', error);
-    res.status(500).json({ error: 'Error al guardar retencion' });
-  }
-});
-
-app.get('/api/retenciones/ultimo', (req: Request, res: ExpressResponse) => {
-  res.json({ ultimoNumero: retencionesSettings.ultimoNumero });
-});
-
-app.put('/api/retenciones/ultimo', (req: Request, res: ExpressResponse) => {
-  const { ultimoNumero } = req.body;
-  if (typeof ultimoNumero === 'number' && ultimoNumero >= 0) {
-    retencionesSettings.ultimoNumero = ultimoNumero;
-    res.json({ success: true, ultimoNumero: retencionesSettings.ultimoNumero });
-  } else {
-    res.status(400).json({ error: 'Número inválido' });
-  }
-});
-
-app.delete('/api/retenciones/:id', async (req: Request, res: ExpressResponse) => {
-  try {
-    const { ObjectId } = await import('mongodb');
-    const idParam = req.params.id;
-    const id = Array.isArray(idParam) ? idParam[0] : idParam;
-    
-    const collection = database.getCollection('retenciones');
-    const result = await collection.deleteOne({ _id: new ObjectId(id) });
-    
-    if (result.deletedCount === 0) {
-      res.status(404).json({ error: 'Retención no encontrada' });
-      return;
-    }
-    
-    res.json({ success: true });
-  } catch (error) {
-    console.error('Error eliminando retención:', error);
-    res.status(500).json({ error: 'Error al eliminar retención' });
-  }
-});
-
 // Empresas
 app.get('/api/empresas', async (req: Request, res: ExpressResponse) => {
   try {
@@ -4599,6 +3786,33 @@ app.delete('/api/empresas/:id', async (req: Request, res: ExpressResponse) => {
 });
 
 // Abonos Polar
+
+/**
+ * Entrada del historial de status de una relación (misma forma que escribe sellhub en
+ * services/abonos.ts). Registra cada cambio de status y cada nueva fecha estando en
+ * 'Reprogramado'; devuelve null si no cambió nada de eso.
+ */
+function entradaHistorialAbono(
+  anterior: { status?: string; fechaReprogramada?: Date | null } | null,
+  nuevo: { status: string; fechaReprogramada: Date | null },
+  usuario: string
+) {
+  const REPROGRAMADO = 'Reprogramado';
+  const tiempo = (v: Date | string | null | undefined) => (v ? new Date(v).getTime() : null);
+  const de = anterior?.status || '';
+  const a = nuevo.status || '';
+  const cambioStatus = de !== a;
+  const reprogramada = !!anterior && !cambioStatus && a === REPROGRAMADO && tiempo(anterior.fechaReprogramada) !== tiempo(nuevo.fechaReprogramada);
+  if (!cambioStatus && !reprogramada) return null;
+  const fechaReprogramada = a === REPROGRAMADO ? nuevo.fechaReprogramada : de === REPROGRAMADO ? anterior?.fechaReprogramada ?? null : null;
+  return { de, a, fecha: new Date(), usuario: usuario || 'Sistema', origen: 'web' as const, fechaReprogramada };
+}
+
+function usuarioDeRequest(req: Request): string {
+  const u = (req as any).user;
+  return u?.nombre || u?.username || u?.email || 'Sistema';
+}
+
 app.get('/api/abonos-polar', async (req: Request, res: ExpressResponse) => {
   try {
     const collection = (database as any).getCollection('abonos-polar');
@@ -4623,7 +3837,7 @@ app.get('/api/abonos-polar', async (req: Request, res: ExpressResponse) => {
 
 app.post('/api/abonos-polar', async (req: Request, res: ExpressResponse) => {
   try {
-    const { fecha, nombre, planta, cedula, telefono, nFact, montoFactura, iva, diferencia, tasa, divisa, status, empresa, supervisor, supervisorId, abonos, abonosPagos, ivaPagado, comisionPorcentaje } = req.body;
+    const { fecha, nombre, planta, cedula, telefono, nFact, montoFactura, iva, diferencia, tasa, divisa, status, empresa, supervisor, supervisorId, abonos, abonosPagos, ivaPagado, comisionPorcentaje, productosPendientes } = req.body;
     if (!fecha || !nombre || !planta || !nFact) {
       res.status(400).json({ error: 'Fecha, nombre, planta y número de factura son requeridos' });
       return;
@@ -4647,11 +3861,18 @@ app.post('/api/abonos-polar', async (req: Request, res: ExpressResponse) => {
       tasa: tasa || 0,
       divisa: divisa || 0,
       status: status || '',
+      fechaReprogramada: req.body.fechaReprogramada ? new Date(req.body.fechaReprogramada) : null,
       empresa: empresa || '',
       supervisor: supervisor || '',
       supervisorId: supervisorId || '',
       comisionPorcentaje: comisionPorcentaje || 0,
+      productosPendientes: Array.isArray(productosPendientes) ? productosPendientes : [],
+      // Momento en que la relación pasó a 'Pagado' (filtro "Pagado en").
+      pagadoEn: status === 'Pagado' ? new Date() : null,
+      historialStatus: [] as any[],
     };
+    const entradaInicial = entradaHistorialAbono(null, { status: abono.status, fechaReprogramada: abono.fechaReprogramada }, usuarioDeRequest(req));
+    if (entradaInicial) abono.historialStatus.push(entradaInicial);
     const collection = (database as any).getCollection('abonos-polar');
     const result = await collection.insertOne(abono);
 
@@ -4674,19 +3895,46 @@ app.post('/api/abonos-polar', async (req: Request, res: ExpressResponse) => {
   }
 });
 
-app.put('/api/abonos-polar/:id', async (req: Request, res: ExpressResponse) => {
+app.put('/api/abonos-polar/:id', authenticateToken, async (req: Request, res: ExpressResponse) => {
   try {
     const { ObjectId } = await import('mongodb');
     const idParam = req.params.id;
     const id = Array.isArray(idParam) ? idParam[0] : idParam;
-    const { fecha, nombre, planta, cedula, telefono, nFact, montoFactura, iva, diferencia, tasa, divisa, status, empresa, supervisor, supervisorId, abonos, abonosPagos, ivaPagado, comisionPorcentaje } = req.body;
+    const { fecha, nombre, planta, cedula, telefono, nFact, montoFactura, iva, diferencia, tasa, divisa, status, empresa, supervisor, supervisorId, abonos, abonosPagos, ivaPagado, comisionPorcentaje, productosPendientes } = req.body;
     const totalAbonos = Array.isArray(abonosPagos) && abonosPagos.length > 0
       ? Number(abonosPagos.reduce((sum: number, p: any) => sum + (Number(p.monto) || 0), 0).toFixed(2))
       : (abonos || 0);
-    const updateData: any = { nombre, planta, cedula, telefono, nFact, montoFactura, iva, diferencia, tasa, divisa, status, empresa, supervisor: supervisor || '', supervisorId: supervisorId || '', abonos: totalAbonos, abonosPagos: Array.isArray(abonosPagos) ? abonosPagos : [], ivaPagado: ivaPagado || false, comisionPorcentaje: comisionPorcentaje || 0 };
+    const updateData: any = { nombre, planta, cedula, telefono, nFact, montoFactura, iva, diferencia, tasa, divisa, status, empresa, supervisor: supervisor || '', supervisorId: supervisorId || '', abonos: totalAbonos, abonosPagos: Array.isArray(abonosPagos) ? abonosPagos : [], ivaPagado: ivaPagado || false, comisionPorcentaje: comisionPorcentaje || 0, productosPendientes: Array.isArray(productosPendientes) ? productosPendientes : [] };
     if (fecha) updateData.fecha = new Date(fecha);
+    // Solo se toca si el cliente lo envía, para que quien no maneje este campo no lo borre.
+    if (req.body.fechaReprogramada !== undefined) {
+      updateData.fechaReprogramada = req.body.fechaReprogramada ? new Date(req.body.fechaReprogramada) : null;
+    }
     const collection = (database as any).getCollection('abonos-polar');
-    await collection.updateOne({ _id: new ObjectId(id) }, { $set: updateData });
+
+    const abonoAnterior = await collection.findOne({ _id: new ObjectId(id) });
+    if (abonoAnterior && (abonoAnterior.status || '') !== (status || '')) {
+      updateData.statusModificadoPor = usuarioDeRequest(req);
+      updateData.statusModificadoEn = new Date();
+      // Momento en que la relación pasó a 'Pagado' (filtro "Pagado en"); se limpia si deja de estarlo.
+      updateData.pagadoEn = status === 'Pagado' ? updateData.statusModificadoEn : null;
+    }
+    const entradaHistorial = abonoAnterior
+      ? entradaHistorialAbono(
+          abonoAnterior,
+          {
+            status: status || '',
+            // Si el cliente no envía la fecha, se conserva la guardada.
+            fechaReprogramada: 'fechaReprogramada' in updateData ? updateData.fechaReprogramada : abonoAnterior.fechaReprogramada ?? null,
+          },
+          usuarioDeRequest(req)
+        )
+      : null;
+
+    await collection.updateOne(
+      { _id: new ObjectId(id) },
+      { $set: updateData, ...(entradaHistorial && { $push: { historialStatus: entradaHistorial } }) }
+    );
 
     if (supervisor) {
       await collection.updateMany(
@@ -4765,6 +4013,82 @@ app.delete('/api/abonos-polar/:id', authenticateToken, async (req: Request, res:
   } catch (error) {
     console.error('Error eliminando abono polar:', error);
     res.status(500).json({ error: 'Error al eliminar abono polar' });
+  }
+});
+
+// Lista Negra (clientes de Relación de Cuentas, únicos por cédula)
+const normalizarCedulaListaNegra = (cedula: unknown): string => String(cedula ?? '').replace(/\D/g, '');
+
+app.get('/api/lista-negra', authenticateToken, async (_req: Request, res: ExpressResponse) => {
+  try {
+    const collection = (database as any).getCollection('lista-negra');
+    const lista = await collection.find({}).sort({ creadoEn: -1 }).toArray();
+    res.json(lista);
+  } catch (error) {
+    console.error('Error obteniendo lista negra:', error);
+    res.status(500).json({ error: 'Error al obtener la lista negra' });
+  }
+});
+
+app.post('/api/lista-negra', authenticateToken, async (req: Request, res: ExpressResponse) => {
+  try {
+    const { nombre, cedula, telefono, empresa, planta, motivo } = req.body;
+    const cedulaNormalizada = normalizarCedulaListaNegra(cedula);
+    if (!cedulaNormalizada) {
+      res.status(400).json({ error: 'La cédula es requerida' });
+      return;
+    }
+    const collection = (database as any).getCollection('lista-negra');
+    const existente = await collection.findOne({ cedula: cedulaNormalizada });
+    if (existente) {
+      res.status(409).json({ error: 'Esta cédula ya se encuentra en la lista negra' });
+      return;
+    }
+    const user = (req as any).user;
+    const registro = {
+      cedula: cedulaNormalizada,
+      nombre: nombre || '',
+      telefono: telefono || '',
+      empresa: empresa || '',
+      planta: planta || '',
+      motivo: motivo || '',
+      creadoPor: user?.nombre || user?.username || user?.email || 'Sistema',
+      creadoEn: new Date(),
+    };
+    const result = await collection.insertOne(registro);
+    res.json({ ...registro, _id: result.insertedId });
+  } catch (error) {
+    console.error('Error agregando a lista negra:', error);
+    res.status(500).json({ error: 'Error al agregar a la lista negra' });
+  }
+});
+
+app.put('/api/lista-negra/:id', authenticateToken, async (req: Request, res: ExpressResponse) => {
+  try {
+    const { ObjectId } = await import('mongodb');
+    const idParam = req.params.id;
+    const id = Array.isArray(idParam) ? idParam[0] : idParam;
+    const collection = (database as any).getCollection('lista-negra');
+    await collection.updateOne({ _id: new ObjectId(id) }, { $set: { motivo: req.body.motivo || '' } });
+    const actualizado = await collection.findOne({ _id: new ObjectId(id) });
+    res.json(actualizado || { success: true });
+  } catch (error) {
+    console.error('Error actualizando lista negra:', error);
+    res.status(500).json({ error: 'Error al actualizar la lista negra' });
+  }
+});
+
+app.delete('/api/lista-negra/:id', authenticateToken, async (req: Request, res: ExpressResponse) => {
+  try {
+    const { ObjectId } = await import('mongodb');
+    const idParam = req.params.id;
+    const id = Array.isArray(idParam) ? idParam[0] : idParam;
+    const collection = (database as any).getCollection('lista-negra');
+    await collection.deleteOne({ _id: new ObjectId(id) });
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Error eliminando de lista negra:', error);
+    res.status(500).json({ error: 'Error al eliminar de la lista negra' });
   }
 });
 
