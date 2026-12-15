@@ -189,6 +189,69 @@ router.get('/:id', authenticateToken, async (req: Request, res: Response) => {
   }
 });
 
+/**
+ * Ubicación actual del repartidor asignado a un pedido.
+ * Solo el dueño del pedido, un administrador o el repartidor asignado pueden consultarla.
+ */
+router.get('/:id/delivery-location', authenticateToken, async (req: Request, res: Response) => {
+  try {
+    const userId = req.user?.userId;
+    const { id } = req.params;
+
+    if (!userId) {
+      res.status(401).json({ error: 'No autorizado' });
+      return;
+    }
+
+    const user = await getAuthUser(userId);
+    if (!user) {
+      res.status(401).json({ error: 'No autorizado' });
+      return;
+    }
+
+    const order = await database.getCollection<Order>('orders').findOne({ id });
+    if (!order) {
+      res.status(404).json({ error: 'Pedido no encontrado' });
+      return;
+    }
+
+    const isOwner = order.userId === user.id;
+    const isDelivery = user.rol === 'repartidor' && !!user.deliveryPersonId && user.deliveryPersonId === order.deliveryPersonId;
+    if (!isAdminRole(user) && !isOwner && !isDelivery) {
+      res.status(403).json({ error: 'No tienes permisos para ver esta ubicación' });
+      return;
+    }
+
+    const deliveryPerson = order.deliveryPersonId
+      ? await database.getCollection<any>('deliveryPersons').findOne({ id: order.deliveryPersonId })
+      : null;
+
+    const ultima = deliveryPerson?.ultimaUbicacion;
+    const hasLocation = ultima
+      && typeof ultima.lat === 'number'
+      && typeof ultima.lng === 'number'
+      && Number.isFinite(ultima.lat)
+      && Number.isFinite(ultima.lng);
+
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      orderId: order.id,
+      status: order.status,
+      deliveryPersonId: order.deliveryPersonId || null,
+      deliveryPersonName: deliveryPerson?.nombre || order.deliveryPersonName || null,
+      location: hasLocation
+        ? { lat: ultima.lat, lng: ultima.lng, timestamp: ultima.timestamp || new Date() }
+        : null,
+      destination: typeof order.latitud === 'number' && typeof order.longitud === 'number'
+        ? { lat: order.latitud, lng: order.longitud, direccion: order.direccionCompleta || order.direccion }
+        : null,
+    });
+  } catch (error) {
+    console.error('Error getting delivery location:', error);
+    res.status(500).json({ error: 'Error al obtener la ubicación' });
+  }
+});
+
 const emitOrderEvent = (io: any, event: string, payload: any) => {
   if (!io) return;
   io.emit(event, payload);
