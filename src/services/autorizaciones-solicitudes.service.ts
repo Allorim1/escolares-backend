@@ -382,6 +382,7 @@ const PUSH_EVENTO: Record<TipoEvento, 'autorizaciones' | 'eventos'> = {
   configuracion: 'eventos',
   alerta: 'autorizaciones',
   reporte: 'eventos',
+  sugerencia: 'eventos',
 };
 
 /** `input.destinatarios`: ids de usuario del sellhub de esa tienda. */

@@ -29,6 +29,7 @@ import {
 import { limpiarEventos, listarEventos, listarHistorial, obtenerHistorial } from '../services/autorizaciones-historial.service';
 import { esAdministrador, guardarPanel, iniciarCierreDelDia, panelPara } from '../services/autorizaciones-panel.service';
 import { consultaPara, crearConsulta, estadoTienda, responderConsulta, tomarConsultas } from '../services/autorizaciones-consultas.service';
+import { crearSugerencia, listarSugerencias } from '../services/autorizaciones-sugerencias.service';
 import {
   consultarEspera,
   crearQr,
@@ -388,6 +389,18 @@ movil.post('/consultas', exigirVinculo, exigirAdmin, (req: RequestMovil, res) =>
 /** Qué PCs de la tienda están atendiendo consultas ahora (indicador de la pestaña Consultar). */
 movil.get('/tienda', exigirVinculo, exigirAdmin, (req: RequestMovil, res) => {
   res.json({ ...estadoTienda(req.vinculo!.tiendaId), tiendaId: req.vinculo!.tiendaId });
+});
+
+/**
+ * Productos sugeridos: cualquier supervisor vinculado puede enviarlos; solo los root de la
+ * tienda elegida pueden verlos. Multitienda: se guardan y se listan de la tienda del vínculo.
+ */
+movil.post('/sugerencias', exigirVinculo, async (req: RequestMovil, res) => {
+  res.status(201).json(await crearSugerencia(req.vinculo!, req.body ?? {}));
+});
+
+movil.get('/sugerencias', exigirVinculo, exigirAdmin, async (req: RequestMovil, res) => {
+  res.json({ sugerencias: await listarSugerencias(req.vinculo!.tiendaId), tiendaId: req.vinculo!.tiendaId });
 });
 
 // ---------------------------------------------------------------- ver pantallas (solo root)
