@@ -72,6 +72,8 @@ export const TIPOS_EVENTO = [
   'alerta',
   // Cierre del día para los admins (ver autorizaciones-panel.service.ts).
   'reporte',
+  // Producto sugerido desde la app (ver autorizaciones-sugerencias.service.ts).
+  'sugerencia',
 ] as const;
 export type TipoEvento = (typeof TIPOS_EVENTO)[number];
 

@@ -93,6 +93,11 @@ export async function esAdministrador(v: VinculoPanel): Promise<boolean> {
   return (await actual(v.tiendaId))?.administradores.includes(v.sellhubUsuarioId) ?? false;
 }
 
+/** Ids de usuario de sellhub con rol root en esa tienda (para avisarles de una sugerencia). */
+export async function administradoresDeTienda(tiendaId: string): Promise<string[]> {
+  return (await actual(tiendaId))?.administradores ?? [];
+}
+
 /** Última vez que llegó el resumen de una tienda (para Gestión Multienda). */
 export async function ultimoPanel(tiendaId: string): Promise<Date | null> {
   return (await actual(tiendaId))?.recibidoEn ?? null;
