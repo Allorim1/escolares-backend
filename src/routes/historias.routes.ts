@@ -52,7 +52,7 @@ router.post('/upload', authenticateToken, (req: Request, res: Response) => {
     if (!req.file) return res.status(400).json({ error: 'No se recibió ningún archivo' });
 
     const mediaTipo = req.file.mimetype.startsWith('video/') ? 'video' : 'image';
-    const url = `/uploads/historias/${req.file.filename}`;
+    const url = `/api/uploads/historias/${req.file.filename}`;
     res.json({
       url,
       mediaTipo,
