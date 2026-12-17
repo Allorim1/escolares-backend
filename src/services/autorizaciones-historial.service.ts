@@ -74,6 +74,8 @@ export const TIPOS_EVENTO = [
   'reporte',
   // Producto sugerido desde la app (ver autorizaciones-sugerencias.service.ts).
   'sugerencia',
+  // Respuesta (aceptar/rechazar) del root en sellhub a esa sugerencia.
+  'sugerencia_respuesta',
 ] as const;
 export type TipoEvento = (typeof TIPOS_EVENTO)[number];
 

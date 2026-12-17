@@ -29,7 +29,7 @@ import {
 import { limpiarEventos, listarEventos, listarHistorial, obtenerHistorial } from '../services/autorizaciones-historial.service';
 import { esAdministrador, guardarPanel, iniciarCierreDelDia, panelPara } from '../services/autorizaciones-panel.service';
 import { consultaPara, crearConsulta, estadoTienda, responderConsulta, tomarConsultas } from '../services/autorizaciones-consultas.service';
-import { crearSugerencia, listarSugerencias } from '../services/autorizaciones-sugerencias.service';
+import { crearSugerencia, listarSugerencias, listarSugerenciasParaCaja, resolverSugerencia } from '../services/autorizaciones-sugerencias.service';
 import {
   consultarEspera,
   crearQr,
@@ -185,6 +185,15 @@ caja.get('/consultas', (req, res) => {
 caja.post('/consultas/:id/respuesta', (req, res) => {
   responderConsulta(tiendaDe(req), String(req.params.id), req.body ?? {});
   res.status(204).end();
+});
+
+/** Productos sugeridos desde la APK: sellhub ve pendientes e historial, y decide aquí. */
+caja.get('/sugerencias', async (req, res) => {
+  res.json({ sugerencias: await listarSugerenciasParaCaja(tiendaDe(req)) });
+});
+
+caja.post('/sugerencias/:id/resolver', async (req, res) => {
+  res.json(await resolverSugerencia(tiendaDe(req), String(req.params.id), req.body ?? {}));
 });
 
 /** Fotos de pantalla (JPEG crudo, hasta MAX_FRAME_BYTES). */
@@ -393,7 +402,8 @@ movil.get('/tienda', exigirVinculo, exigirAdmin, (req: RequestMovil, res) => {
 
 /**
  * Productos sugeridos: cualquier supervisor vinculado puede enviarlos; solo los root de la
- * tienda elegida pueden verlos. Multitienda: se guardan y se listan de la tienda del vínculo.
+ * tienda elegida pueden ver los pendientes en «Recibidas». Las ya decididas en sellhub se
+ * omiten aquí y quedan en el historial de sellhub. Multitienda: tienda del vínculo elegido.
  */
 movil.post('/sugerencias', exigirVinculo, async (req: RequestMovil, res) => {
   res.status(201).json(await crearSugerencia(req.vinculo!, req.body ?? {}));
